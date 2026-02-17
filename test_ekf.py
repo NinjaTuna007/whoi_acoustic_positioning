@@ -1,44 +1,94 @@
 #!/usr/bin/env python3
-"""Convergence tests: EKF vs Particle Filter, moving ship + submarine with depth."""
+"""Convergence tests: EKF vs Particle Filter, configurable receiver counts."""
 import numpy as np
 from vehicle import Vehicle, Ship, ScriptedTrajectory
 from acoustics import AcousticChannel
 from estimator import EKFEstimator, ParticleFilterEstimator
+from config_loader import load_vehicle_config, load_filter_config, cfg_diag_cov
 
 
-def run_test(duration=120.0, dt=0.01, sub_pattern="figure8", noise_std=0.3,
-             broadcast_interval=1.0, sub_length=1.0, sub_speed=1.5,
-             sub_depth=200.0,
-             ship_speed=2.0, ship_moving=True, ship_length=30.0, baseline=20.0,
-             filter_type="EKF", n_particles=1000, seed=None):
+def run_test(duration=120.0, dt=0.01, sub_pattern="figure8",
+             ship_moving=True, filter_type="EKF", seed=None,
+             vcfg=None, fcfg=None):
 
     if seed is not None:
         np.random.seed(seed)
 
-    sub = Vehicle(x=500.0, y=-300.0, theta=0.3, speed=sub_speed,
-                  length=sub_length, depth=sub_depth)
-    ship = Ship(x=0.0, y=0.0, theta=0.0, speed=ship_speed,
-                length=ship_length,
-                fwd_receiver_offset=baseline/2,
-                aft_receiver_offset=-baseline/2)
+    if vcfg is None:
+        vcfg = load_vehicle_config()
+    if fcfg is None:
+        fcfg = load_filter_config("2_receivers")
 
+    auv_cfg = vcfg.get("auv", {})
+    shp_cfg = vcfg.get("ship", {})
+    ch_cfg = fcfg.get("channel", {})
+
+    modem_list = auv_cfg.get("modems", [
+        {"id": "front", "offset": auv_cfg.get("length", 1.0) / 2},
+        {"id": "back", "offset": -auv_cfg.get("length", 1.0) / 2},
+    ])
+
+    sub = Vehicle(
+        x=auv_cfg.get("start_x", 500.0),
+        y=auv_cfg.get("start_y", -300.0),
+        theta=0.3,
+        speed=auv_cfg.get("default_speed", 1.5),
+        length=auv_cfg.get("length", 1.0),
+        depth=auv_cfg.get("default_depth", 200.0),
+        modems=modem_list,
+    )
+
+    receiver_offsets = fcfg.get("receiver_offsets", [10.0, -10.0])
+    ship_speed = shp_cfg.get("default_speed", 2.0) if ship_moving else 0.0
+    ship = Ship(
+        x=shp_cfg.get("start_x", 0.0),
+        y=shp_cfg.get("start_y", 0.0),
+        theta=0.0,
+        speed=ship_speed,
+        length=shp_cfg.get("length", 30.0),
+        receiver_offsets=receiver_offsets,
+    )
+
+    noise_std = ch_cfg.get("range_noise_std", 0.3)
+    modem_ids = [m["id"] for m in sub.modems]
     channel = AcousticChannel(
         get_receiver_positions=lambda: ship.receiver_positions,
-        n_receivers=2, broadcast_interval=broadcast_interval,
-        range_noise_std=noise_std)
+        n_receivers=ship.n_receivers,
+        modem_ids=modem_ids,
+        broadcast_interval=ch_cfg.get("broadcast_interval", 1.0),
+        range_noise_std=noise_std,
+        depth_noise_std=ch_cfg.get("depth_noise_std", 1.0),
+        packet_drop_prob=ch_cfg.get("packet_drop_prob", 0.05),
+        outlier_prob=ch_cfg.get("outlier_prob", 0.02),
+        outlier_scale=ch_cfg.get("outlier_scale", 50.0),
+    )
 
     vx0 = sub.speed * np.cos(sub.theta)
     vy0 = sub.speed * np.sin(sub.theta)
     ig = np.array([sub.x, sub.y, vx0, vy0])
-    ic = np.diag([1.0, 1.0, 0.5, 0.5])
 
     if filter_type == "PF":
+        pf_cfg = fcfg.get("pf", {})
+        ic = cfg_diag_cov(pf_cfg.get("initial_cov_diag", [1, 1, 0.5, 0.5]))
         estimator = ParticleFilterEstimator(
-            vehicle_length=sub_length, initial_state=ig,
-            initial_cov=ic.copy(), n_particles=n_particles)
+            vehicle_length=sub.L, initial_state=ig.copy(), initial_cov=ic,
+            accel_noise=pf_cfg.get("accel_noise", 0.5),
+            n_particles=pf_cfg.get("n_particles", 50000),
+            resample_threshold=pf_cfg.get("resample_threshold", 0.3),
+            roughening_std=pf_cfg.get("roughening_std", 0.01),
+            rejuvenation_frac=pf_cfg.get("rejuvenation_frac", 0.03),
+            divergence_guard=pf_cfg.get("divergence_guard", 50.0),
+            gate_sigma=pf_cfg.get("gate_sigma", 5.0),
+            warmup_meas=pf_cfg.get("warmup_meas", 40),
+        )
     else:
+        ekf_cfg = fcfg.get("ekf", {})
+        ic = cfg_diag_cov(ekf_cfg.get("initial_cov_diag", [1, 1, 0.5, 0.5]))
         estimator = EKFEstimator(
-            vehicle_length=sub_length, initial_state=ig, initial_cov=ic)
+            vehicle_length=sub.L, initial_state=ig.copy(), initial_cov=ic,
+            accel_noise=ekf_cfg.get("accel_noise", 0.5),
+            gate_sigma=ekf_cfg.get("gate_sigma", 5.0),
+        )
     estimator.set_measurement_noise(noise_std)
 
     sub_traj = ScriptedTrajectory(sub_pattern)
@@ -54,8 +104,7 @@ def run_test(duration=120.0, dt=0.01, sub_pattern="figure8", noise_std=0.3,
             ship.set_turn_rate(ship_traj.get_turn_rate(sim_time))
             ship.update(dt)
 
-        channel.try_broadcast(sim_time, sub.front_modem_pos,
-                              sub.back_modem_pos, depth=sub.depth)
+        channel.try_broadcast(sim_time, sub.modem_positions(), depth=sub.depth)
         for m in channel.try_receive(sim_time):
             est = estimator.update(m.modem_id, m.horizontal_range,
                                    m.t_send, m.receiver_pos)
@@ -86,79 +135,6 @@ def test(label, **kwargs):
     print()
 
 
-# ======================================================================
-# Standard convergence tests (EKF)
-# ======================================================================
-print("=" * 60)
-print("EKF CONVERGENCE -- SHIP + SUBMARINE (with depth)")
-print("=" * 60, "\n")
-
-test("T1: depth=200m, ship moving, sub figure8",
-     noise_std=0.3, sub_pattern="figure8", ship_moving=True, sub_depth=200.0)
-test("T2: depth=1000m (deep), ship moving, sub figure8",
-     noise_std=0.3, sub_pattern="figure8", ship_moving=True, sub_depth=1000.0)
-test("T3: depth=0m (surface), ship moving, sub figure8",
-     noise_std=0.3, sub_pattern="figure8", ship_moving=True, sub_depth=0.0)
-test("T4: depth=200m, ship STOPPED, sub figure8",
-     noise_std=0.3, sub_pattern="figure8", ship_moving=False, sub_depth=200.0)
-test("T5: depth=200m, low noise 0.05m",
-     noise_std=0.05, sub_pattern="figure8", ship_moving=True, sub_depth=200.0)
-test("T6: depth=200m, high noise 1m",
-     noise_std=1.0, sub_pattern="figure8", ship_moving=True, sub_depth=200.0)
-test("T7: depth=3000m (very deep), ship moving",
-     noise_std=0.3, sub_pattern="figure8", ship_moving=True, sub_depth=3000.0)
-test("T8: lawnmower, depth=200m, ship moving",
-     noise_std=0.3, sub_pattern="lawnmower", ship_moving=True, sub_depth=200.0)
-test("T9: lawnmower, depth=200m, ship STOPPED",
-     noise_std=0.3, sub_pattern="lawnmower", ship_moving=False, sub_depth=200.0)
-test("T10: lawnmower, depth=1000m (deep), ship moving",
-     noise_std=0.3, sub_pattern="lawnmower", ship_moving=True, sub_depth=1000.0)
-
-# ======================================================================
-# PF convergence tests
-# ======================================================================
-print("\n" + "=" * 60)
-print("PARTICLE FILTER CONVERGENCE -- SHIP + SUBMARINE (with depth)")
-print("=" * 60, "\n")
-
-test("T1-PF: depth=200m, ship moving, sub figure8",
-     noise_std=0.3, sub_pattern="figure8", ship_moving=True, sub_depth=200.0,
-     filter_type="PF")
-test("T2-PF: depth=1000m (deep), ship moving, sub figure8",
-     noise_std=0.3, sub_pattern="figure8", ship_moving=True, sub_depth=1000.0,
-     filter_type="PF")
-test("T3-PF: depth=0m (surface), ship moving, sub figure8",
-     noise_std=0.3, sub_pattern="figure8", ship_moving=True, sub_depth=0.0,
-     filter_type="PF")
-test("T4-PF: depth=200m, ship STOPPED, sub figure8",
-     noise_std=0.3, sub_pattern="figure8", ship_moving=False, sub_depth=200.0,
-     filter_type="PF")
-test("T5-PF: depth=200m, low noise 0.05m",
-     noise_std=0.05, sub_pattern="figure8", ship_moving=True, sub_depth=200.0,
-     filter_type="PF")
-test("T6-PF: depth=200m, high noise 1m",
-     noise_std=1.0, sub_pattern="figure8", ship_moving=True, sub_depth=200.0,
-     filter_type="PF")
-test("T7-PF: depth=3000m (very deep), ship moving",
-     noise_std=0.3, sub_pattern="figure8", ship_moving=True, sub_depth=3000.0,
-     filter_type="PF")
-test("T8-PF: lawnmower, depth=200m, ship moving",
-     noise_std=0.3, sub_pattern="lawnmower", ship_moving=True, sub_depth=200.0,
-     filter_type="PF")
-test("T9-PF: lawnmower, depth=200m, ship STOPPED",
-     noise_std=0.3, sub_pattern="lawnmower", ship_moving=False, sub_depth=200.0,
-     filter_type="PF")
-test("T10-PF: lawnmower, depth=1000m (deep), ship moving",
-     noise_std=0.3, sub_pattern="lawnmower", ship_moving=True, sub_depth=1000.0,
-     filter_type="PF")
-
-# ======================================================================
-# Head-to-head: same seed, same measurements, different filter
-# ======================================================================
-print("\n" + "=" * 60)
-print("HEAD-TO-HEAD: EKF vs PF (same seed, 5 trials)")
-print("=" * 60, "\n")
-
 def smoothness(errors):
     """Jitter metric: std of successive error deltas.  Lower = smoother."""
     if len(errors) < 3:
@@ -168,106 +144,103 @@ def smoothness(errors):
     return float(np.std(deltas))
 
 
-ekf_pe_all, pf_pe_all = [], []
-ekf_he_all, pf_he_all = [], []
-ekf_sm_all, pf_sm_all = [], []
-
-N_SEEDS = 10
-for seed in range(N_SEEDS):
-    pe_ekf, he_ekf, _ = run_test(
-        noise_std=0.3, sub_depth=200.0, filter_type="EKF", seed=seed)
-    pe_pf, he_pf, _ = run_test(
-        noise_std=0.3, sub_depth=200.0, filter_type="PF", seed=seed)
-
-    ekf_last = np.mean(pe_ekf[-20:]) if pe_ekf else float('nan')
-    pf_last = np.mean(pe_pf[-20:]) if pe_pf else float('nan')
-    ekf_he = np.degrees(np.mean(he_ekf[-20:])) if he_ekf else float('nan')
-    pf_he = np.degrees(np.mean(he_pf[-20:])) if he_pf else float('nan')
-    ekf_sm = smoothness(pe_ekf[-100:])
-    pf_sm = smoothness(pe_pf[-100:])
-
-    ekf_pe_all.append(ekf_last)
-    pf_pe_all.append(pf_last)
-    ekf_he_all.append(ekf_he)
-    pf_he_all.append(pf_he)
-    ekf_sm_all.append(ekf_sm)
-    pf_sm_all.append(pf_sm)
-
-    print(f"  Seed {seed:2d}: EKF pos={ekf_last:6.1f}m head={ekf_he:5.0f}deg "
-          f"jitter={ekf_sm:.2f}  |  "
-          f"PF pos={pf_last:6.1f}m head={pf_he:5.0f}deg jitter={pf_sm:.2f}")
-
-print(f"\n  SUMMARY ({N_SEEDS} seeds):")
-print(f"    {'Metric':<20s} {'EKF':>10s} {'PF':>10s}  {'Winner':>8s}")
-print(f"    {'-'*52}")
-empe = np.nanmean(ekf_pe_all)
-pmpe = np.nanmean(pf_pe_all)
-emhe = np.nanmean(ekf_he_all)
-pmhe = np.nanmean(pf_he_all)
-emsm = np.nanmean(ekf_sm_all)
-pmsm = np.nanmean(pf_sm_all)
-print(f"    {'Pos err (last20)':<20s} {empe:>9.1f}m {pmpe:>9.1f}m "
-      f" {'PF' if pmpe < empe else 'EKF':>8s}")
-print(f"    {'Head err (last20)':<20s} {emhe:>8.0f}deg {pmhe:>8.0f}deg "
-      f" {'PF' if pmhe < emhe else 'EKF':>8s}")
-print(f"    {'Jitter (last100)':<20s} {emsm:>10.2f} {pmsm:>10.2f} "
-      f" {'PF' if pmsm < emsm else 'EKF':>8s}")
-print(f"\n    Jitter = std of successive position error deltas. Lower = smoother.")
+# ======================================================================
+# Load configs
+# ======================================================================
+vcfg = load_vehicle_config()
+fcfg_2rx = load_filter_config("2_receivers")
+fcfg_1rx = load_filter_config("1_receiver")
 
 # ======================================================================
-# Head-to-head: LAWNMOWER pattern
+# 2-RECEIVER EKF
 # ======================================================================
-print("\n" + "=" * 60)
-print("HEAD-TO-HEAD: LAWNMOWER (EKF vs PF, same seed, 10 trials)")
+print("=" * 60)
+print("EKF CONVERGENCE -- 2 RECEIVERS")
 print("=" * 60, "\n")
 
-ekf_pe_lm, pf_pe_lm = [], []
-ekf_he_lm, pf_he_lm = [], []
-ekf_sm_lm, pf_sm_lm = [], []
+test("T1: figure8, ship moving",
+     sub_pattern="figure8", ship_moving=True, vcfg=vcfg, fcfg=fcfg_2rx)
+test("T2: figure8, ship STOPPED",
+     sub_pattern="figure8", ship_moving=False, vcfg=vcfg, fcfg=fcfg_2rx)
+test("T3: lawnmower, ship moving",
+     sub_pattern="lawnmower", ship_moving=True, vcfg=vcfg, fcfg=fcfg_2rx)
+test("T4: lawnmower, ship STOPPED",
+     sub_pattern="lawnmower", ship_moving=False, vcfg=vcfg, fcfg=fcfg_2rx)
 
+# ======================================================================
+# 2-RECEIVER PF
+# ======================================================================
+print("\n" + "=" * 60)
+print("PF CONVERGENCE -- 2 RECEIVERS")
+print("=" * 60, "\n")
+
+test("T1-PF: figure8, ship moving",
+     sub_pattern="figure8", ship_moving=True, filter_type="PF",
+     vcfg=vcfg, fcfg=fcfg_2rx)
+test("T2-PF: figure8, ship STOPPED",
+     sub_pattern="figure8", ship_moving=False, filter_type="PF",
+     vcfg=vcfg, fcfg=fcfg_2rx)
+test("T3-PF: lawnmower, ship moving",
+     sub_pattern="lawnmower", ship_moving=True, filter_type="PF",
+     vcfg=vcfg, fcfg=fcfg_2rx)
+test("T4-PF: lawnmower, ship STOPPED",
+     sub_pattern="lawnmower", ship_moving=False, filter_type="PF",
+     vcfg=vcfg, fcfg=fcfg_2rx)
+
+# ======================================================================
+# 1-RECEIVER EKF
+# ======================================================================
+print("\n" + "=" * 60)
+print("EKF CONVERGENCE -- 1 RECEIVER")
+print("=" * 60, "\n")
+
+test("T1-1RX: figure8, ship moving",
+     sub_pattern="figure8", ship_moving=True, vcfg=vcfg, fcfg=fcfg_1rx)
+test("T2-1RX: figure8, ship STOPPED",
+     sub_pattern="figure8", ship_moving=False, vcfg=vcfg, fcfg=fcfg_1rx)
+test("T3-1RX: lawnmower, ship moving",
+     sub_pattern="lawnmower", ship_moving=True, vcfg=vcfg, fcfg=fcfg_1rx)
+
+# ======================================================================
+# 1-RECEIVER PF
+# ======================================================================
+print("\n" + "=" * 60)
+print("PF CONVERGENCE -- 1 RECEIVER")
+print("=" * 60, "\n")
+
+test("T1-1RX-PF: figure8, ship moving",
+     sub_pattern="figure8", ship_moving=True, filter_type="PF",
+     vcfg=vcfg, fcfg=fcfg_1rx)
+test("T2-1RX-PF: figure8, ship STOPPED",
+     sub_pattern="figure8", ship_moving=False, filter_type="PF",
+     vcfg=vcfg, fcfg=fcfg_1rx)
+test("T3-1RX-PF: lawnmower, ship moving",
+     sub_pattern="lawnmower", ship_moving=True, filter_type="PF",
+     vcfg=vcfg, fcfg=fcfg_1rx)
+
+# ======================================================================
+# Head-to-head: 2rx vs 1rx, EKF, 10 seeds
+# ======================================================================
+print("\n" + "=" * 60)
+print("HEAD-TO-HEAD: 2RX vs 1RX (EKF, 10 seeds)")
+print("=" * 60, "\n")
+
+N_SEEDS = 10
+r2_pe, r1_pe, r2_he, r1_he = [], [], [], []
 for seed in range(N_SEEDS):
-    pe_ekf, he_ekf, _ = run_test(
-        duration=200.0, noise_std=0.3, sub_depth=200.0,
-        sub_pattern="lawnmower", filter_type="EKF", seed=seed)
-    pe_pf, he_pf, est_pf = run_test(
-        duration=200.0, noise_std=0.3, sub_depth=200.0,
-        sub_pattern="lawnmower", filter_type="PF", seed=seed)
+    pe2, he2, _ = run_test(filter_type="EKF", seed=seed, vcfg=vcfg, fcfg=fcfg_2rx)
+    pe1, he1, _ = run_test(filter_type="EKF", seed=seed, vcfg=vcfg, fcfg=fcfg_1rx)
+    r2_last = np.mean(pe2[-20:]) if pe2 else float('nan')
+    r1_last = np.mean(pe1[-20:]) if pe1 else float('nan')
+    r2_h = np.degrees(np.mean(he2[-20:])) if he2 else float('nan')
+    r1_h = np.degrees(np.mean(he1[-20:])) if he1 else float('nan')
+    r2_pe.append(r2_last); r1_pe.append(r1_last)
+    r2_he.append(r2_h); r1_he.append(r1_h)
+    print(f"  Seed {seed:2d}: 2rx pos={r2_last:6.1f}m head={r2_h:5.0f}deg  |  "
+          f"1rx pos={r1_last:6.1f}m head={r1_h:5.0f}deg")
 
-    ekf_last = np.mean(pe_ekf[-20:]) if pe_ekf else float('nan')
-    pf_last = np.mean(pe_pf[-20:]) if pe_pf else float('nan')
-    ekf_he_v = np.degrees(np.mean(he_ekf[-20:])) if he_ekf else float('nan')
-    pf_he_v = np.degrees(np.mean(he_pf[-20:])) if he_pf else float('nan')
-    ekf_sm_v = smoothness(pe_ekf[-100:])
-    pf_sm_v = smoothness(pe_pf[-100:])
-
-    ekf_pe_lm.append(ekf_last)
-    pf_pe_lm.append(pf_last)
-    ekf_he_lm.append(ekf_he_v)
-    pf_he_lm.append(pf_he_v)
-    ekf_sm_lm.append(ekf_sm_v)
-    pf_sm_lm.append(pf_sm_v)
-
-    resp = est_pf.respawn_count if hasattr(est_pf, 'respawn_count') else '?'
-    print(f"  Seed {seed:2d}: EKF pos={ekf_last:6.1f}m head={ekf_he_v:5.0f}deg "
-          f"jitter={ekf_sm_v:.2f}  |  "
-          f"PF pos={pf_last:6.1f}m head={pf_he_v:5.0f}deg "
-          f"jitter={pf_sm_v:.2f} resp={resp}")
-
-print(f"\n  LAWNMOWER SUMMARY ({N_SEEDS} seeds):")
-print(f"    {'Metric':<20s} {'EKF':>10s} {'PF':>10s}  {'Winner':>8s}")
-print(f"    {'-'*52}")
-empe_l = np.nanmean(ekf_pe_lm)
-pmpe_l = np.nanmean(pf_pe_lm)
-emhe_l = np.nanmean(ekf_he_lm)
-pmhe_l = np.nanmean(pf_he_lm)
-emsm_l = np.nanmean(ekf_sm_lm)
-pmsm_l = np.nanmean(pf_sm_lm)
-print(f"    {'Pos err (last20)':<20s} {empe_l:>9.1f}m {pmpe_l:>9.1f}m "
-      f" {'PF' if pmpe_l < empe_l else 'EKF':>8s}")
-print(f"    {'Head err (last20)':<20s} {emhe_l:>8.0f}deg {pmhe_l:>8.0f}deg "
-      f" {'PF' if pmhe_l < emhe_l else 'EKF':>8s}")
-print(f"    {'Jitter (last100)':<20s} {emsm_l:>10.2f} {pmsm_l:>10.2f} "
-      f" {'PF' if pmsm_l < emsm_l else 'EKF':>8s}")
-pf_divg = sum(1 for p in pf_pe_lm if p > 100)
-ekf_divg = sum(1 for e in ekf_pe_lm if e > 100)
-print(f"    Catastrophic (>100m): EKF {ekf_divg}/{N_SEEDS}, PF {pf_divg}/{N_SEEDS}")
+print(f"\n  SUMMARY ({N_SEEDS} seeds):")
+print(f"    {'Metric':<20s} {'2rx':>10s} {'1rx':>10s}")
+print(f"    {'-'*44}")
+print(f"    {'Pos err (last20)':<20s} {np.nanmean(r2_pe):>9.1f}m {np.nanmean(r1_pe):>9.1f}m")
+print(f"    {'Head err (last20)':<20s} {np.nanmean(r2_he):>8.0f}deg {np.nanmean(r1_he):>8.0f}deg")

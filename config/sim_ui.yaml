@@ -1,0 +1,35 @@
+# Pygame simulation display parameters.
+
+window:
+  width: 1400
+  height: 900
+  fps: 60
+
+camera:
+  zoom_factor: 1.15      # per scroll notch
+  smooth: 0.04           # auto-track smoothing coefficient
+  min_scale: 0.002       # px/m
+  max_scale: 200.0
+
+trail:
+  max_points: 4000
+
+colors:
+  background:     [12, 22, 42]
+  grid_minor:     [22, 34, 55]
+  grid_major:     [35, 52, 78]
+  sub:            [50, 220, 120]
+  estimate:       [255, 165, 0]
+  ship:           [180, 190, 210]
+  hull:           [120, 135, 160]
+  front_modem:    [255, 80, 80]
+  back_modem:     [80, 130, 255]
+  fwd_receiver:   [255, 230, 80]
+  aft_receiver:   [80, 255, 200]
+  text:           [200, 210, 230]
+  depth_bar:      [40, 80, 160]
+
+fonts:
+  family: monospace
+  size: 13
+  bold_size: 15

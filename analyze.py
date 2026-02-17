@@ -2,7 +2,8 @@
 """Headless simulation + analysis: ship + submarine with depth.
 
 Supports both EKF and Particle Filter estimators via --filter flag.
-Run with --compare for a side-by-side EKF vs PF analysis."""
+Run with --compare for a side-by-side EKF vs PF analysis.
+Use --config to select a receiver configuration (e.g. 1_receiver, 2_receivers)."""
 
 import argparse
 import numpy as np
@@ -10,41 +11,93 @@ import matplotlib.pyplot as plt
 from vehicle import Vehicle, Ship, ScriptedTrajectory
 from acoustics import AcousticChannel
 from estimator import EKFEstimator, ParticleFilterEstimator
+from config_loader import (load_vehicle_config, load_filter_config,
+                           cfg_diag_cov)
 
 
 def run_headless(
     duration: float = 120.0, dt: float = 0.01,
-    sub_pattern: str = "figure8", noise_std: float = 0.3,
-    broadcast_interval: float = 1.0, sub_length: float = 1.0,
-    sub_speed: float = 1.5, sub_depth: float = 200.0,
-    ship_speed: float = 2.0, ship_length: float = 30.0, baseline: float = 20.0,
+    sub_pattern: str = "figure8",
     filter_type: str = "EKF", seed: int = None,
+    vcfg: dict = None, fcfg: dict = None,
 ):
     if seed is not None:
         np.random.seed(seed)
 
-    sub = Vehicle(x=500.0, y=-300.0, theta=0.3, speed=sub_speed,
-                  length=sub_length, depth=sub_depth)
-    ship = Ship(x=0.0, y=0.0, theta=0.0, speed=ship_speed,
-                length=ship_length,
-                fwd_receiver_offset=baseline/2,
-                aft_receiver_offset=-baseline/2)
+    if vcfg is None:
+        vcfg = load_vehicle_config()
+    if fcfg is None:
+        fcfg = load_filter_config("2_receivers")
 
+    auv = vcfg.get("auv", {})
+    shp = vcfg.get("ship", {})
+    ch_cfg = fcfg.get("channel", {})
+
+    modem_list = auv.get("modems", [
+        {"id": "front", "offset": auv.get("length", 1.0) / 2},
+        {"id": "back", "offset": -auv.get("length", 1.0) / 2},
+    ])
+
+    sub = Vehicle(
+        x=auv.get("start_x", 500.0),
+        y=auv.get("start_y", -300.0),
+        theta=0.3,
+        speed=auv.get("default_speed", 1.5),
+        length=auv.get("length", 1.0),
+        depth=auv.get("default_depth", 200.0),
+        modems=modem_list,
+    )
+
+    receiver_offsets = fcfg.get("receiver_offsets", [10.0, -10.0])
+    ship = Ship(
+        x=shp.get("start_x", 0.0),
+        y=shp.get("start_y", 0.0),
+        theta=0.0,
+        speed=shp.get("default_speed", 2.0),
+        length=shp.get("length", 30.0),
+        receiver_offsets=receiver_offsets,
+    )
+
+    modem_ids = [m["id"] for m in sub.modems]
+    noise_std = ch_cfg.get("range_noise_std", 0.3)
     channel = AcousticChannel(
         get_receiver_positions=lambda: ship.receiver_positions,
-        n_receivers=2, broadcast_interval=broadcast_interval,
-        range_noise_std=noise_std)
+        n_receivers=ship.n_receivers,
+        modem_ids=modem_ids,
+        broadcast_interval=ch_cfg.get("broadcast_interval", 1.0),
+        range_noise_std=noise_std,
+        depth_noise_std=ch_cfg.get("depth_noise_std", 1.0),
+        packet_drop_prob=ch_cfg.get("packet_drop_prob", 0.05),
+        outlier_prob=ch_cfg.get("outlier_prob", 0.02),
+        outlier_scale=ch_cfg.get("outlier_scale", 50.0),
+    )
 
     vx0 = sub.speed * np.cos(sub.theta)
     vy0 = sub.speed * np.sin(sub.theta)
-    ig = np.array([sub.x + 100.0, sub.y - 80.0,
-                   vx0 + 0.5, vy0 - 0.3])
+    ig = np.array([sub.x, sub.y, vx0, vy0])
 
     if filter_type == "PF":
+        pf_cfg = fcfg.get("pf", {})
+        ic = cfg_diag_cov(pf_cfg.get("initial_cov_diag", [1, 1, 0.5, 0.5]))
         estimator = ParticleFilterEstimator(
-            vehicle_length=sub_length, initial_state=ig)
+            vehicle_length=sub.L, initial_state=ig.copy(), initial_cov=ic,
+            accel_noise=pf_cfg.get("accel_noise", 0.5),
+            n_particles=pf_cfg.get("n_particles", 50000),
+            resample_threshold=pf_cfg.get("resample_threshold", 0.3),
+            roughening_std=pf_cfg.get("roughening_std", 0.01),
+            rejuvenation_frac=pf_cfg.get("rejuvenation_frac", 0.03),
+            divergence_guard=pf_cfg.get("divergence_guard", 50.0),
+            gate_sigma=pf_cfg.get("gate_sigma", 5.0),
+            warmup_meas=pf_cfg.get("warmup_meas", 40),
+        )
     else:
-        estimator = EKFEstimator(vehicle_length=sub_length, initial_state=ig)
+        ekf_cfg = fcfg.get("ekf", {})
+        ic = cfg_diag_cov(ekf_cfg.get("initial_cov_diag", [1, 1, 0.5, 0.5]))
+        estimator = EKFEstimator(
+            vehicle_length=sub.L, initial_state=ig.copy(), initial_cov=ic,
+            accel_noise=ekf_cfg.get("accel_noise", 0.5),
+            gate_sigma=ekf_cfg.get("gate_sigma", 5.0),
+        )
     estimator.set_measurement_noise(noise_std)
 
     sub_traj = ScriptedTrajectory(sub_pattern)
@@ -69,8 +122,7 @@ def run_headless(
         ship.set_turn_rate(ship_traj.get_turn_rate(sim_time))
         ship.update(dt)
 
-        channel.try_broadcast(sim_time, sub.front_modem_pos,
-                              sub.back_modem_pos, depth=sub.depth)
+        channel.try_broadcast(sim_time, sub.modem_positions(), depth=sub.depth)
         for m in channel.try_receive(sim_time):
             meas_times.append(m.t_send)
             meas_slant_true.append(m.slant_range_true)
@@ -85,9 +137,9 @@ def run_headless(
                 pos_errors.append(np.linalg.norm(sub.position - est.position))
                 he = abs(sub.theta - est.theta)
                 heading_errors.append(min(he, 2*np.pi - he))
-                cov_xx.append(est.covariance[0,0])
-                cov_yy.append(est.covariance[1,1])
-                cov_tt.append(est.covariance[2,2])
+                cov_xx.append(est.covariance[0, 0])
+                cov_yy.append(est.covariance[1, 1])
+                cov_tt.append(est.covariance[2, 2])
 
         if step % 10 == 0:
             times.append(sim_time)
@@ -173,7 +225,6 @@ def plot_comparison(ekf_data, pf_data, save_path="comparison_results.png"):
     fig.suptitle("EKF vs Particle Filter Comparison",
                  fontsize=16, fontweight="bold")
 
-    # Trajectories
     ax = axes[0, 0]
     ax.plot(ekf_data["true_x"], ekf_data["true_y"], "g-", lw=1.5,
             alpha=0.7, label="True")
@@ -187,7 +238,6 @@ def plot_comparison(ekf_data, pf_data, save_path="comparison_results.png"):
     ax.set_title("Trajectories"); ax.legend(fontsize=8)
     ax.set_aspect("equal"); ax.grid(True, alpha=0.3)
 
-    # Position error overlay
     ax = axes[0, 1]
     ne, np_ = len(ekf_data["pos_errors"]), len(pf_data["pos_errors"])
     ax.plot(range(ne), ekf_data["pos_errors"], color="orange", lw=0.6,
@@ -205,26 +255,14 @@ def plot_comparison(ekf_data, pf_data, save_path="comparison_results.png"):
     ax.set_xlabel("Meas #"); ax.set_ylabel("Pos Error (m)")
     ax.set_title("Position Error"); ax.legend(fontsize=8); ax.grid(True, alpha=0.3)
 
-    # Heading error overlay
     ax = axes[0, 2]
     ax.plot(range(ne), np.degrees(ekf_data["heading_errors"]),
             color="orange", lw=0.6, alpha=0.5, label="EKF")
     ax.plot(range(np_), np.degrees(pf_data["heading_errors"]),
             color="cyan", lw=0.6, alpha=0.5, label="PF")
-    if ne > 20:
-        w = min(20, ne // 3)
-        r = np.convolve(np.degrees(ekf_data["heading_errors"]),
-                        np.ones(w)/w, mode="valid")
-        ax.plot(np.arange(len(r))+w//2, r, color="orange", lw=2)
-    if np_ > 20:
-        w = min(20, np_ // 3)
-        r = np.convolve(np.degrees(pf_data["heading_errors"]),
-                        np.ones(w)/w, mode="valid")
-        ax.plot(np.arange(len(r))+w//2, r, color="cyan", lw=2)
     ax.set_xlabel("Meas #"); ax.set_ylabel("Head Error (deg)")
     ax.set_title("Heading Error"); ax.legend(fontsize=8); ax.grid(True, alpha=0.3)
 
-    # Covariance overlay
     ax = axes[1, 0]
     ax.semilogy(range(ne), np.sqrt(ekf_data["cov_xx"]),
                 color="orange", lw=1, label="EKF std(x)")
@@ -234,7 +272,6 @@ def plot_comparison(ekf_data, pf_data, save_path="comparison_results.png"):
     ax.set_title("Position Uncertainty"); ax.legend(fontsize=8)
     ax.grid(True, alpha=0.3)
 
-    # Speed comparison
     ax = axes[1, 1]
     ax.plot(range(ne), ekf_data["est_v"], color="orange", lw=0.8,
             alpha=0.7, label="EKF")
@@ -245,7 +282,6 @@ def plot_comparison(ekf_data, pf_data, save_path="comparison_results.png"):
     ax.set_title("Speed Estimate"); ax.legend(fontsize=8)
     ax.grid(True, alpha=0.3)
 
-    # Summary statistics
     ax = axes[1, 2]
     ax.axis("off")
     stats = []
@@ -270,7 +306,7 @@ def plot_comparison(ekf_data, pf_data, save_path="comparison_results.png"):
         for key, fmt, label in [
             ("mean20_pe", "{:.1f}m", "Pos err (last 20)"),
             ("mean_pe", "{:.1f}m", "Pos err (2nd half)"),
-            ("mean20_he", "{:.0f}°", "Head err (last 20)"),
+            ("mean20_he", "{:.0f}\u00b0", "Head err (last 20)"),
             ("n", "{:d}", "Estimates"),
         ]:
             vals = [fmt.format(s[key]) for s in stats]
@@ -290,26 +326,29 @@ if __name__ == "__main__":
                         help="Filter type (default: EKF)")
     parser.add_argument("--compare", action="store_true",
                         help="Run both EKF and PF and show comparison")
+    parser.add_argument("--config", default="2_receivers",
+                        help="Filter config name (e.g. 2_receivers, 1_receiver)")
     parser.add_argument("--duration", type=float, default=120.0)
-    parser.add_argument("--noise", type=float, default=0.3)
-    parser.add_argument("--depth", type=float, default=200.0)
     parser.add_argument("--seed", type=int, default=None)
     args = parser.parse_args()
 
+    vcfg = load_vehicle_config()
+    fcfg = load_filter_config(args.config)
+    n_rx = len(fcfg.get("receiver_offsets", []))
+    depth = vcfg.get("auv", {}).get("default_depth", 200.0)
+
     if args.compare:
-        print("Running EKF vs PF comparison...")
+        print(f"Running EKF vs PF comparison [{args.config}]...")
         print("  EKF...", end=" ", flush=True)
-        ekf_data = run_headless(duration=args.duration, noise_std=args.noise,
-                                sub_depth=args.depth, filter_type="EKF",
-                                seed=args.seed)
+        ekf_data = run_headless(duration=args.duration, filter_type="EKF",
+                                seed=args.seed, vcfg=vcfg, fcfg=fcfg)
         ne = len(ekf_data["pos_errors"])
         print(f"{ne} estimates, "
               f"final={ekf_data['pos_errors'][-1]:.1f}m" if ne else "no estimates")
 
         print("  PF...", end=" ", flush=True)
-        pf_data = run_headless(duration=args.duration, noise_std=args.noise,
-                               sub_depth=args.depth, filter_type="PF",
-                               seed=args.seed)
+        pf_data = run_headless(duration=args.duration, filter_type="PF",
+                               seed=args.seed, vcfg=vcfg, fcfg=fcfg)
         np_ = len(pf_data["pos_errors"])
         print(f"{np_} estimates, "
               f"final={pf_data['pos_errors'][-1]:.1f}m" if np_ else "no estimates")
@@ -318,11 +357,10 @@ if __name__ == "__main__":
         plot_comparison(ekf_data, pf_data, "comparison_results.png")
     else:
         ft = args.filter
-        print(f"Running: {ft}, ship + sub (figure8, depth={args.depth}m), "
-              f"{args.duration}s, noise={args.noise}m ...")
-        data = run_headless(duration=args.duration, noise_std=args.noise,
-                            sub_depth=args.depth, filter_type=ft,
-                            seed=args.seed)
+        print(f"Running: {ft}, config={args.config} ({n_rx}rx), "
+              f"depth={depth}m, {args.duration}s ...")
+        data = run_headless(duration=args.duration, filter_type=ft,
+                            seed=args.seed, vcfg=vcfg, fcfg=fcfg)
         n = len(data["pos_errors"])
         print(f"  Measurements: {len(data['meas_times'])}")
         print(f"  Estimates: {n}")
@@ -333,5 +371,5 @@ if __name__ == "__main__":
             print(f"  Final head error: "
                   f"{np.degrees(data['heading_errors'][-1]):.1f} deg")
         print(f"\nPlotting ({ft})...")
-        suffix = f" — {ft}" + (" (with depth)" if args.depth > 0 else "")
+        suffix = f" — {ft} [{args.config}]"
         plot_results(data, f"analysis_{ft.lower()}.png", suffix)

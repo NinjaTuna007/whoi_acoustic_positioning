@@ -1044,3 +1044,100 @@ uses it identically to the EKF.  A huge ellipse = the particle cloud
 is extremely spread out, which is a faithful but alarming indicator
 that the filter is losing track.  The warning system now alerts the
 user before this gets out of hand.
+
+---
+
+## Entry 22 — YAML Config System & Configurable Modems/Receivers
+
+### Motivation
+
+All tuning parameters, vehicle dimensions, noise values, filter params,
+and UI settings were hardcoded across multiple files.  Changing the
+number of receivers (1 vs 2) or the number of AUV modems required
+editing source code.  The user requested a clean YAML-based config
+system so experiments can be swapped at runtime.
+
+### Architecture
+
+```
+config/
+  vehicle_dimensions.yaml   # AUV length, speed, start pose, modem list;
+                            # Ship length, speed, start pose
+  sim_ui.yaml               # Window size, FPS, camera params, colors, fonts
+  filter_params/
+    2_receivers.yaml        # receiver_offsets, channel noise, EKF/PF/heading params
+    1_receiver.yaml         # single center receiver, adjusted tuning
+```
+
+New module: `config_loader.py`
+- `load_vehicle_config()` → dict
+- `load_filter_config(name_or_path)` → dict  (resolves by name or absolute path)
+- `load_ui_config()` → dict
+- `list_filter_configs()` → list of available config names
+- Helpers: `cfg_color(list) → tuple`, `cfg_diag_cov(list) → np.ndarray`
+
+### Changes made
+
+1. **vehicle.py** — `Vehicle` now accepts `modems: List[dict]` parameter
+   (list of `{"id": str, "offset": float}`).  Defaults to front/back at ±L/2.
+   Added `modem_positions() → dict`, `n_modems` property.
+   `Ship` now accepts `receiver_offsets: List[float]` instead of separate
+   fwd/aft offsets.  Added `n_receivers` property.
+
+2. **acoustics.py** — `AcousticChannel` now takes `modem_ids: List[str]`
+   and schedules broadcasts evenly across the interval for N modems.
+   `try_broadcast()` accepts a `modem_positions: dict` instead of
+   separate front/back positions.
+
+3. **sim.py** — Complete rewrite of initialization:
+   - Loads all three config sources on startup.
+   - `_build_scene()` creates vehicles, channel, filters from config.
+   - `--config` CLI arg selects filter config (default: 2_receivers).
+   - **C key** cycles through available filter configs at runtime
+     (resets the scene with the new config).
+   - All colors read from `sim_ui.yaml`.
+   - HUD shows current config name, modem/receiver counts.
+   - `draw_ship()` renders N receiver dots (not just 2).
+   - Range circles drawn for all receiver×modem combinations.
+
+4. **analyze.py** — Accepts `--config` CLI arg.  Loads configs and passes
+   `vcfg`/`fcfg` to `run_headless()`.  Uses config for all channel and
+   filter parameters.
+
+5. **test_ekf.py** — Loads configs via config_loader.  Runs the full
+   2-receiver and 1-receiver test suites (EKF + PF each), plus a
+   head-to-head 2rx vs 1rx comparison over 10 seeds.
+
+6. **requirements.txt** — Created: numpy, pygame, matplotlib, pyyaml.
+
+### Smoke test
+
+```
+2_receivers     EKF:  29 estimates, final_pe=1.6m
+2_receivers     PF:  29 estimates, final_pe=1.6m
+1_receiver      EKF:   9 estimates, final_pe=1.0m
+1_receiver      PF:   9 estimates, final_pe=1.0m
+All smoke tests passed.
+```
+
+### How to use
+
+```bash
+# Default (2 receivers):
+python3 sim.py
+
+# Single receiver:
+python3 sim.py --config 1_receiver
+
+# Headless analysis with 1 receiver:
+python3 analyze.py --config 1_receiver --filter PF --compare
+
+# Press C in the sim to cycle configs at runtime
+```
+
+### Next steps
+
+- Tune 1-receiver filter params (they're currently conservative placeholders).
+- Run full convergence tests with `test_ekf.py` for both configs.
+- Consider adding 3-receiver config for experimentation.
+- Update README.md with config system documentation.

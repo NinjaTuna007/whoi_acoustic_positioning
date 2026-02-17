@@ -1,0 +1,31 @@
+# Filter & channel parameters tuned for 2-receiver ship configuration.
+
+receiver_offsets: [10.0, -10.0]   # ship hull positions (metres from center)
+
+channel:
+  broadcast_interval: 1.0   # seconds between broadcasts per modem
+  range_noise_std: 0.3      # metres
+  depth_noise_std: 1.0      # metres
+  packet_drop_prob: 0.05
+  outlier_prob: 0.02
+  outlier_scale: 50.0       # metres
+
+ekf:
+  accel_noise: 0.5          # WNOA process noise (m/s^2)
+  gate_sigma: 5.0           # innovation gate threshold (sigma)
+  warmup: 20                # heading filter activates after this many updates
+  initial_cov_diag: [1.0, 1.0, 0.5, 0.5]   # [pos_x, pos_y, vel_x, vel_y]
+
+pf:
+  accel_noise: 0.5
+  n_particles: 50000
+  resample_threshold: 0.3   # resample when N_eff < threshold * N
+  roughening_std: 0.01
+  rejuvenation_frac: 0.03   # fraction of particles replaced from EKF
+  divergence_guard: 50.0    # respawn if PF drifts this far from EKF (metres)
+  gate_sigma: 5.0
+  warmup_meas: 40           # EKF warm-up measurements before PF activates
+  initial_cov_diag: [1.0, 1.0, 0.5, 0.5]
+
+heading:
+  decay: 0.998              # log-odds exponential decay for disambiguator

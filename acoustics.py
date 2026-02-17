@@ -1,6 +1,8 @@
 """
 Acoustic broadcast/receive model with depth and realistic noise.
 
+Supports configurable numbers of modems (broadcasters) and receivers.
+
 Noise sources modelled:
   1. Range noise        – additive Gaussian on slant range  (default 0.3 m)
   2. Depth sensor noise – additive Gaussian on reported depth (default 1.0 m)
@@ -34,13 +36,13 @@ class Broadcast:
 
 @dataclass
 class Measurement:
-    modem_id: str             # "front" or "back"
-    receiver_id: int          # 0 = fwd, 1 = aft hydrophone
+    modem_id: str             # e.g. "front", "back", "mid"
+    receiver_id: int          # index into receiver list
     t_send: float
     t_arrive: float
     slant_range_true: float
     slant_range_meas: float   # noisy slant range
-    horizontal_range: float   # sqrt(slant_meas² – reported_depth²) → EKF input
+    horizontal_range: float   # sqrt(slant_meas² – reported_depth²) → filter input
     send_depth: float         # noisy depth from broadcast
     true_depth: float         # ground-truth depth (for analysis)
     is_outlier: bool          # flagged for analysis
@@ -50,13 +52,17 @@ class Measurement:
 
 class AcousticChannel:
     """
-    Acoustic channel with realistic noise model.
+    Acoustic channel with configurable modems/receivers and realistic noise.
+
+    Modem IDs are provided as a list of strings (e.g. ["front", "back"]).
+    Broadcast times are evenly staggered within each broadcast_interval.
     """
 
     def __init__(
         self,
         get_receiver_positions: Callable[[], List[np.ndarray]],
         n_receivers: int = 2,
+        modem_ids: List[str] = None,
         broadcast_interval: float = 1.0,
         range_noise_std: float = 0.3,
         depth_noise_std: float = 1.0,
@@ -78,9 +84,13 @@ class AcousticChannel:
         self.c_assumed = speed_of_sound
         self.c_true = speed_of_sound + sos_bias
 
-        self.half_interval = broadcast_interval / 2.0
-        self.next_front_time = 0.0
-        self.next_back_time = self.half_interval
+        # Modem scheduling: evenly stagger N modems within each interval
+        self.modem_ids = modem_ids if modem_ids is not None else ["front", "back"]
+        n_modems = len(self.modem_ids)
+        self.next_times = {
+            mid: broadcast_interval * i / n_modems
+            for i, mid in enumerate(self.modem_ids)
+        }
 
         self.in_flight: List[Broadcast] = []
         self.measurements: List[Measurement] = []
@@ -92,19 +102,23 @@ class AcousticChannel:
         self.total_outliers = 0
 
     def try_broadcast(self, sim_time: float,
-                      front_pos: np.ndarray, back_pos: np.ndarray,
+                      modem_positions: dict,
                       depth: float = 0.0):
-        if sim_time >= self.next_front_time:
-            self.in_flight.append(
-                Broadcast("front", sim_time, front_pos.copy(), depth))
-            self.next_front_time += self.broadcast_interval
-            self.total_sent += 1
+        """Queue broadcasts for modems whose time has come.
 
-        if sim_time >= self.next_back_time:
-            self.in_flight.append(
-                Broadcast("back", sim_time, back_pos.copy(), depth))
-            self.next_back_time += self.broadcast_interval
-            self.total_sent += 1
+        Args:
+            sim_time: Current simulation time.
+            modem_positions: dict of {modem_id: np.ndarray (2D position)}.
+            depth: AUV depth (metres below surface).
+        """
+        for mid in self.modem_ids:
+            if mid not in modem_positions:
+                continue
+            if sim_time >= self.next_times[mid]:
+                self.in_flight.append(
+                    Broadcast(mid, sim_time, modem_positions[mid].copy(), depth))
+                self.next_times[mid] += self.broadcast_interval
+                self.total_sent += 1
 
     def try_receive(self, sim_time: float) -> List[Measurement]:
         receiver_positions = self.get_receiver_positions()
@@ -117,7 +131,6 @@ class AcousticChannel:
                 recv_pos = receiver_positions[recv_id]
                 horiz_dist = np.linalg.norm(bc.send_pos - recv_pos)
 
-                # True 3D slant range (physics uses true SoS & true depth)
                 true_slant = np.sqrt(horiz_dist**2 + bc.send_depth**2)
                 travel_time = true_slant / self.c_true
                 arrival_time = bc.t_send + travel_time
@@ -126,12 +139,10 @@ class AcousticChannel:
                     all_arrived = False
                     continue
 
-                # --- Packet drop ---
                 if np.random.random() < self.packet_drop_prob:
                     self.total_dropped += 1
                     continue
 
-                # --- Range noise ---
                 is_outlier = False
                 if np.random.random() < self.outlier_prob:
                     noise = np.random.normal(0, self.outlier_scale)
@@ -140,19 +151,13 @@ class AcousticChannel:
                 else:
                     noise = np.random.normal(0, self.range_noise_std)
 
-                # Receiver computes range from travel time using ASSUMED SoS
-                # range_meas = c_assumed * (t_arrive - t_send) + noise
-                # = c_assumed * true_slant / c_true + noise
-                # = true_slant * (c_assumed / c_true) + noise
                 sos_factor = self.c_assumed / self.c_true
                 slant_meas = true_slant * sos_factor + noise
 
-                # --- Depth noise (from sub's pressure sensor in broadcast) ---
                 reported_depth = bc.send_depth + np.random.normal(
                     0, self.depth_noise_std)
                 reported_depth = max(reported_depth, 0.0)
 
-                # --- Horizontal range (what the estimator sees) ---
                 horiz_meas = np.sqrt(
                     max(slant_meas**2 - reported_depth**2, 0.0))
 

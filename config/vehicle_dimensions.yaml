@@ -1,0 +1,25 @@
+# Vehicle physical dimensions and initial conditions.
+# These do not change between receiver-count scenarios.
+
+auv:
+  length: 1.0           # metres
+  default_speed: 1.5    # m/s
+  default_depth: 200.0  # metres below surface
+  start_x: 500.0        # metres
+  start_y: -300.0
+  start_theta: 0.5      # radians
+
+  # Broadcaster (modem) positions along the forward axis.
+  # Origin at AUV center, positive = bow direction.
+  modems:
+    - id: front
+      offset: 0.5       # metres forward of center
+    - id: back
+      offset: -0.5      # metres aft of center
+
+ship:
+  length: 30.0           # metres
+  default_speed: 2.0     # m/s
+  start_x: 0.0
+  start_y: 0.0
+  start_theta: 0.0

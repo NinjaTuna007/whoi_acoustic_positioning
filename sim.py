@@ -17,6 +17,7 @@ Controls:
 
   F1 : toggle AUV autopilot      F2 : toggle ship autopilot
   T  : toggle filter (EKF / PF)
+  C  : cycle receiver config
   P  : cycle AUV autopilot pattern
   N  : toggle noise               +/- : noise level
   U  : toggle uncertainty ellipse
@@ -24,6 +25,7 @@ Controls:
 """
 
 import sys
+import argparse
 import numpy as np
 import pygame
 import matplotlib
@@ -33,28 +35,9 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from vehicle import Vehicle, Ship, ScriptedTrajectory
 from acoustics import AcousticChannel, Measurement
 from estimator import EKFEstimator, ParticleFilterEstimator, VehicleEstimate
-
-# --- Initial window size (user can resize) ---
-INIT_W, INIT_H = 1400, 900
-FPS = 60
-SIM_DT = 1.0 / FPS
-
-# --- Colours ---
-BG         = (12, 22, 42)
-GRID_MINOR = (22, 34, 55)
-GRID_MAJOR = (35, 52, 78)
-SUB_COL    = (50, 220, 120)
-EST_COL    = (255, 165, 0)
-SHIP_COL   = (180, 190, 210)
-HULL_COL   = (120, 135, 160)
-FRONT_M    = (255, 80, 80)
-BACK_M     = (80, 130, 255)
-FWD_R      = (255, 230, 80)
-AFT_R      = (80, 255, 200)
-TXT        = (200, 210, 230)
-DEPTH_BAR  = (40, 80, 160)
-
-ZOOM_FACTOR = 1.15               # per scroll notch
+from config_loader import (load_vehicle_config, load_filter_config,
+                           load_ui_config, list_filter_configs,
+                           cfg_color, cfg_diag_cov)
 
 
 def _nice_grid_step(raw: float) -> float:
@@ -83,23 +66,22 @@ def _fmt_dist(d: float) -> str:
 # Camera
 # ============================================================================
 class Camera:
-    MIN_SCALE = 0.002
-    MAX_SCALE = 200.0
-    SMOOTH    = 0.04
-
-    def __init__(self, win_w: int, win_h: int):
+    def __init__(self, win_w: int, win_h: int, ui_cfg: dict):
+        cam = ui_cfg.get("camera", {})
+        self.MIN_SCALE = cam.get("min_scale", 0.002)
+        self.MAX_SCALE = cam.get("max_scale", 200.0)
+        self.SMOOTH = cam.get("smooth", 0.04)
         self.win_w = win_w
         self.win_h = win_h
-        self.cx    = 0.0
-        self.cy    = 0.0
+        self.cx = 0.0
+        self.cy = 0.0
         self.scale = 1.0
-        self.auto  = True           # auto-track both vehicles
+        self.auto = True
 
     def resize(self, w: int, h: int):
         self.win_w = w
         self.win_h = h
 
-    # ---- auto-tracking ----
     def auto_update(self, points: list[np.ndarray]):
         if not self.auto or not points:
             return
@@ -113,30 +95,25 @@ class Camera:
 
         tcx = (lo_x + hi_x) / 2.0
         tcy = (lo_y + hi_y) / 2.0
-        sx  = self.win_w / max(hi_x - lo_x, 1.0)
-        sy  = self.win_h / max(hi_y - lo_y, 1.0)
+        sx = self.win_w / max(hi_x - lo_x, 1.0)
+        sy = self.win_h / max(hi_y - lo_y, 1.0)
         tsc = np.clip(min(sx, sy), self.MIN_SCALE, self.MAX_SCALE)
 
         s = self.SMOOTH
-        self.cx    += s * (tcx - self.cx)
-        self.cy    += s * (tcy - self.cy)
+        self.cx += s * (tcx - self.cx)
+        self.cy += s * (tcy - self.cy)
         self.scale += s * (tsc - self.scale)
 
-    # ---- manual controls ----
     def zoom_at_screen(self, sx: int, sy: int, factor: float):
-        """Zoom so the world point under (sx, sy) stays fixed."""
         self.auto = False
         wx, wy = self.s2w(sx, sy)
         self.scale = np.clip(self.scale * factor, self.MIN_SCALE, self.MAX_SCALE)
-        # After scaling, the same world point would map to a different screen
-        # position.  Shift centre so it maps back to (sx, sy).
         new_sx = self.win_w / 2 + (wx - self.cx) * self.scale
         new_sy = self.win_h / 2 - (wy - self.cy) * self.scale
         self.cx += (new_sx - sx) / self.scale
         self.cy -= (new_sy - sy) / self.scale
 
     def pan_screen(self, dx: int, dy: int):
-        """Pan by screen-pixel delta."""
         self.auto = False
         self.cx -= dx / self.scale
         self.cy += dy / self.scale
@@ -144,7 +121,6 @@ class Camera:
     def reset_auto(self):
         self.auto = True
 
-    # ---- coordinate transforms ----
     def w2s(self, wx: float, wy: float) -> tuple[int, int]:
         return (int(self.win_w / 2 + (wx - self.cx) * self.scale),
                 int(self.win_h / 2 - (wy - self.cy) * self.scale))
@@ -184,11 +160,17 @@ def draw_torpedo(surf, cam, pos, theta, L, color, modem_cols=None):
         r = max(int(cam.scale * 0.25), 3)
         pygame.draw.circle(surf, modem_cols[0],
                            (cx + int(hl*ct), cy - int(hl*st)), r)
-        pygame.draw.circle(surf, modem_cols[1],
-                           (cx - int(hl*ct), cy + int(hl*st)), r)
+        if len(modem_cols) > 1:
+            pygame.draw.circle(surf, modem_cols[1],
+                               (cx - int(hl*ct), cy + int(hl*st)), r)
 
 
-def draw_ship(surf, cam, ship):
+def draw_ship(surf, cam, ship, colors):
+    hull_col = cfg_color(colors.get("hull", [120, 135, 160]))
+    ship_col = cfg_color(colors.get("ship", [180, 190, 210]))
+    fwd_r_col = cfg_color(colors.get("fwd_receiver", [255, 230, 80]))
+    aft_r_col = cfg_color(colors.get("aft_receiver", [80, 255, 200]))
+
     cx, cy = cam.w2s(ship.x, ship.y)
     hl = max(ship.L / 2.0 * cam.scale, 8)
     hw = max(1.8 * cam.scale, 5)
@@ -200,17 +182,20 @@ def draw_ship(surf, cam, ship):
         (hl*0.3, -hw), (hl*0.7, -hw*0.7),
     ]
     pts = _rot(hull, ct, st, cx, cy)
-    pygame.draw.polygon(surf, HULL_COL, pts)
-    pygame.draw.polygon(surf, SHIP_COL, pts, 2)
+    pygame.draw.polygon(surf, hull_col, pts)
+    pygame.draw.polygon(surf, ship_col, pts, 2)
     bo = -ship.L * 0.15 * cam.scale
     bw, bh = 2.5 * cam.scale, 1.2 * cam.scale
     br = [(bo-bw/2, -bh/2), (bo+bw/2, -bh/2),
           (bo+bw/2, bh/2), (bo-bw/2, bh/2)]
     bpts = _rot(br, ct, st, cx, cy)
     pygame.draw.polygon(surf, (160, 170, 190), bpts)
-    pygame.draw.polygon(surf, SHIP_COL, bpts, 1)
-    for pos2d, col in [(ship.fwd_receiver_pos, FWD_R),
-                       (ship.aft_receiver_pos, AFT_R)]:
+    pygame.draw.polygon(surf, ship_col, bpts, 1)
+
+    # Draw all receiver dots
+    recv_cols = [fwd_r_col, aft_r_col]
+    for i, pos2d in enumerate(ship.receiver_positions):
+        col = recv_cols[i % len(recv_cols)]
         sx, sy = cam.w2s(pos2d[0], pos2d[1])
         r = max(int(cam.scale * 0.4), 3)
         pygame.draw.circle(surf, col, (sx, sy), r)
@@ -231,7 +216,7 @@ def draw_dashed_circle(surf, color, center, radius, width=1):
             pygame.draw.lines(surf, color, False, pts, width)
 
 
-def draw_ellipse(surf, cam, est, estimator):
+def draw_ellipse(surf, cam, est, estimator, est_col):
     if not est.valid or est.covariance is None:
         return
     a, b, angle = estimator.get_uncertainty_ellipse()
@@ -248,8 +233,8 @@ def draw_ellipse(surf, cam, est, estimator):
         pts.append((cx + int(ex*ca + ey*sa), cy + int(-(ex*sa - ey*ca))))
     if len(pts) > 2:
         es = pygame.Surface((cam.win_w, cam.win_h), pygame.SRCALPHA)
-        pygame.draw.polygon(es, (255, 165, 0, 30), pts)
-        pygame.draw.polygon(es, (255, 165, 0, 90), pts, 2)
+        pygame.draw.polygon(es, est_col + (30,), pts)
+        pygame.draw.polygon(es, est_col + (90,), pts, 2)
         surf.blit(es, (0, 0))
 
 
@@ -257,102 +242,175 @@ def draw_ellipse(surf, cam, est, estimator):
 # Simulation
 # ============================================================================
 class Simulation:
-    def __init__(self):
+    def __init__(self, filter_config_name: str = "2_receivers"):
+        # ---- load configs ----
+        self.vcfg = load_vehicle_config()
+        self.ui = load_ui_config()
+        self.filter_config_name = filter_config_name
+        self.fcfg = load_filter_config(filter_config_name)
+
+        self._available_configs = list_filter_configs()
+
+        # ---- unpack UI config ----
+        win = self.ui.get("window", {})
+        colors = self.ui.get("colors", {})
+        fonts = self.ui.get("fonts", {})
+
+        self.C = {k: cfg_color(v) for k, v in colors.items()}
+        self.zoom_factor = self.ui.get("camera", {}).get("zoom_factor", 1.15)
+        self.fps = win.get("fps", 60)
+        self.sim_dt = 1.0 / self.fps
+
+        # ---- pygame init ----
         pygame.init()
-        self.win_w = INIT_W
-        self.win_h = INIT_H
+        self.win_w = win.get("width", 1400)
+        self.win_h = win.get("height", 900)
         self.screen = pygame.display.set_mode(
             (self.win_w, self.win_h), pygame.RESIZABLE)
         pygame.display.set_caption("Acoustic Positioning — Ship & AUV (depth)")
         self.clock = pygame.time.Clock()
-        self.font  = pygame.font.SysFont("monospace", 13)
-        self.bfont = pygame.font.SysFont("monospace", 15, bold=True)
+        self.font = pygame.font.SysFont(
+            fonts.get("family", "monospace"), fonts.get("size", 13))
+        self.bfont = pygame.font.SysFont(
+            fonts.get("family", "monospace"), fonts.get("bold_size", 15),
+            bold=True)
 
-        # ---- vehicles ----
-        self.sub = Vehicle(x=500.0, y=-300.0, theta=0.5,
-                           speed=1.5, length=1.0, depth=200.0)
+        # ---- build scene from config ----
+        self._build_scene()
+
+    def _build_scene(self):
+        """Create vehicles, channel, filters from current configs."""
+        auv = self.vcfg.get("auv", {})
+        shp = self.vcfg.get("ship", {})
+        ch = self.fcfg.get("channel", {})
+
+        # Modem config from vehicle_dimensions
+        modem_list = auv.get("modems", [
+            {"id": "front", "offset": auv.get("length", 1.0) / 2},
+            {"id": "back", "offset": -auv.get("length", 1.0) / 2},
+        ])
+
+        self.sub = Vehicle(
+            x=auv.get("start_x", 500.0),
+            y=auv.get("start_y", -300.0),
+            theta=auv.get("start_theta", 0.5),
+            speed=auv.get("default_speed", 1.5),
+            length=auv.get("length", 1.0),
+            depth=auv.get("default_depth", 200.0),
+            modems=modem_list,
+        )
         self.sub_auto = False
         self.sub_traj = ScriptedTrajectory("figure8")
         self.sub_pat_i = 0
         self.sub_pats = ["figure8", "circle", "straight", "lawnmower"]
 
-        self.ship = Ship(x=0.0, y=0.0, theta=0.0, speed=2.0, length=30.0,
-                         fwd_receiver_offset=10.0, aft_receiver_offset=-10.0)
+        receiver_offsets = self.fcfg.get("receiver_offsets", [10.0, -10.0])
+        self.ship = Ship(
+            x=shp.get("start_x", 0.0),
+            y=shp.get("start_y", 0.0),
+            theta=shp.get("start_theta", 0.0),
+            speed=shp.get("default_speed", 2.0),
+            length=shp.get("length", 30.0),
+            receiver_offsets=receiver_offsets,
+        )
         self.ship_auto = True
         self.ship_traj = ScriptedTrajectory("drift")
 
-        # ---- acoustics ----
+        modem_ids = [m["id"] for m in self.sub.modems]
         self.channel = AcousticChannel(
             get_receiver_positions=lambda: self.ship.receiver_positions,
-            n_receivers=2, broadcast_interval=1.0, range_noise_std=0.3)
+            n_receivers=self.ship.n_receivers,
+            modem_ids=modem_ids,
+            broadcast_interval=ch.get("broadcast_interval", 1.0),
+            range_noise_std=ch.get("range_noise_std", 0.3),
+            depth_noise_std=ch.get("depth_noise_std", 1.0),
+            packet_drop_prob=ch.get("packet_drop_prob", 0.05),
+            outlier_prob=ch.get("outlier_prob", 0.02),
+            outlier_scale=ch.get("outlier_scale", 50.0),
+        )
 
-        # ---- estimators ----
-        self.filter_mode = "PF"   # start with PF (the new hotness)
+        self.filter_mode = "PF"
         self._init_filters()
 
-        # ---- camera ----
-        self.cam = Camera(self.win_w, self.win_h)
+        self.cam = Camera(self.win_w, self.win_h, self.ui)
         self.cam.cx = (self.sub.x + self.ship.x) / 2
         self.cam.cy = (self.sub.y + self.ship.y) / 2
         self.cam.scale = 0.5
 
-        # ---- state ----
         self.t = 0.0
-        self.paused  = False
+        self.paused = False
         self.running = True
         self.show_ell = True
         self._dragging = False
 
-        self.sub_trail:  list[tuple[float,float]] = []
-        self.est_trail:  list[tuple[float,float]] = []
-        self.ship_trail: list[tuple[float,float]] = []
-        self.max_trail = 4000
+        trail_max = self.ui.get("trail", {}).get("max_points", 4000)
+        self.max_trail = trail_max
+        self.sub_trail: list[tuple[float, float]] = []
+        self.est_trail: list[tuple[float, float]] = []
+        self.ship_trail: list[tuple[float, float]] = []
 
         self.recent: list[Measurement] = []
         self.pe_buf: list[float] = []
         self.he_buf: list[float] = []
 
-        # Full history for end-screen plots
-        self.hist_sub_xy: list[tuple[float,float]] = []
-        self.hist_est_xy: list[tuple[float,float]] = []
-        self.hist_ship_xy: list[tuple[float,float]] = []
-        self.hist_pe: list[tuple[float,float]] = []
-        self.hist_he: list[tuple[float,float]] = []
+        self.hist_sub_xy: list[tuple[float, float]] = []
+        self.hist_est_xy: list[tuple[float, float]] = []
+        self.hist_ship_xy: list[tuple[float, float]] = []
+        self.hist_pe: list[tuple[float, float]] = []
+        self.hist_he: list[tuple[float, float]] = []
 
     # ---------- helpers ----------
     def _init_filters(self):
         vx0 = self.sub.speed * np.cos(self.sub.theta)
         vy0 = self.sub.speed * np.sin(self.sub.theta)
         ig = np.array([self.sub.x, self.sub.y, vx0, vy0])
-        # Start with tight covariance — we know where the sub is
-        ic = np.diag([1.0, 1.0, 0.5, 0.5])
+
+        ekf_cfg = self.fcfg.get("ekf", {})
+        pf_cfg = self.fcfg.get("pf", {})
+        head_cfg = self.fcfg.get("heading", {})
+
+        ic_ekf = cfg_diag_cov(ekf_cfg.get("initial_cov_diag", [1, 1, 0.5, 0.5]))
+        ic_pf = cfg_diag_cov(pf_cfg.get("initial_cov_diag", [1, 1, 0.5, 0.5]))
+
         self.ekf = EKFEstimator(
-            vehicle_length=self.sub.L, initial_state=ig, initial_cov=ic)
+            vehicle_length=self.sub.L,
+            initial_state=ig.copy(),
+            initial_cov=ic_ekf,
+            accel_noise=ekf_cfg.get("accel_noise", 0.5),
+            gate_sigma=ekf_cfg.get("gate_sigma", 5.0),
+        )
         self.pf = ParticleFilterEstimator(
-            vehicle_length=self.sub.L, initial_state=ig.copy(),
-            initial_cov=ic.copy())
+            vehicle_length=self.sub.L,
+            initial_state=ig.copy(),
+            initial_cov=ic_pf,
+            accel_noise=pf_cfg.get("accel_noise", 0.5),
+            n_particles=pf_cfg.get("n_particles", 50000),
+            resample_threshold=pf_cfg.get("resample_threshold", 0.3),
+            roughening_std=pf_cfg.get("roughening_std", 0.01),
+            rejuvenation_frac=pf_cfg.get("rejuvenation_frac", 0.03),
+            divergence_guard=pf_cfg.get("divergence_guard", 50.0),
+            gate_sigma=pf_cfg.get("gate_sigma", 5.0),
+            warmup_meas=pf_cfg.get("warmup_meas", 40),
+        )
 
     @property
     def active_filter(self):
         return self.pf if self.filter_mode == "PF" else self.ekf
 
     def _reset(self):
-        self.sub.x, self.sub.y = 500.0, -300.0
-        self.sub.theta, self.sub.speed, self.sub.depth = 0.5, 1.5, 200.0
-        self.sub.depth_rate = 0.0
-        self.ship.x, self.ship.y = 0.0, 0.0
-        self.ship.theta, self.ship.speed = 0.0, 2.0
-        self.t = 0.0
-        self.sub_trail.clear(); self.est_trail.clear(); self.ship_trail.clear()
-        self.pe_buf.clear(); self.he_buf.clear(); self.recent.clear()
-        self.hist_sub_xy.clear(); self.hist_est_xy.clear()
-        self.hist_ship_xy.clear(); self.hist_pe.clear(); self.hist_he.clear()
-        self.channel = AcousticChannel(
-            get_receiver_positions=lambda: self.ship.receiver_positions,
-            n_receivers=2, broadcast_interval=self.channel.broadcast_interval,
-            range_noise_std=self.channel.range_noise_std)
-        self._init_filters()
-        self.cam.reset_auto()
+        self._build_scene()
+
+    def _cycle_config(self):
+        if not self._available_configs:
+            return
+        try:
+            idx = self._available_configs.index(self.filter_config_name)
+        except ValueError:
+            idx = -1
+        idx = (idx + 1) % len(self._available_configs)
+        self.filter_config_name = self._available_configs[idx]
+        self.fcfg = load_filter_config(self.filter_config_name)
+        self._build_scene()
 
     # ---------- input ----------
     def handle_events(self):
@@ -386,6 +444,8 @@ class Simulation:
                     self._reset()
                 elif k == pygame.K_t:
                     self.filter_mode = "PF" if self.filter_mode == "EKF" else "EKF"
+                elif k == pygame.K_c:
+                    self._cycle_config()
                 elif k == pygame.K_u:
                     self.show_ell = not self.show_ell
                 elif k == pygame.K_n:
@@ -401,12 +461,11 @@ class Simulation:
             elif ev.type == pygame.MOUSEWHEEL:
                 mx, my = pygame.mouse.get_pos()
                 if ev.y > 0:
-                    self.cam.zoom_at_screen(mx, my, ZOOM_FACTOR)
+                    self.cam.zoom_at_screen(mx, my, self.zoom_factor)
                 elif ev.y < 0:
-                    self.cam.zoom_at_screen(mx, my, 1.0 / ZOOM_FACTOR)
+                    self.cam.zoom_at_screen(mx, my, 1.0 / self.zoom_factor)
 
             elif ev.type == pygame.MOUSEBUTTONDOWN:
-                # Middle button or Shift+Left for pan
                 if ev.button == 2:
                     self._dragging = True
                 elif ev.button == 1 and (pygame.key.get_mods() & pygame.KMOD_SHIFT):
@@ -469,24 +528,21 @@ class Simulation:
 
         if self.sub_auto:
             self.sub.set_turn_rate(self.sub_traj.get_turn_rate(self.t))
-        self.sub.update(SIM_DT)
+        self.sub.update(self.sim_dt)
 
         if self.ship_auto:
             self.ship.set_turn_rate(self.ship_traj.get_turn_rate(self.t))
-        self.ship.update(SIM_DT)
+        self.ship.update(self.sim_dt)
 
         self.channel.try_broadcast(
-            self.t, self.sub.front_modem_pos, self.sub.back_modem_pos,
-            depth=self.sub.depth)
+            self.t, self.sub.modem_positions(), depth=self.sub.depth)
         self.ekf.set_measurement_noise(self.channel.range_noise_std)
         self.pf.set_measurement_noise(self.channel.range_noise_std)
 
-        filt = self.active_filter
         for m in self.channel.try_receive(self.t):
             self.recent.append(m)
             if len(self.recent) > 20:
                 self.recent.pop(0)
-            # Feed BOTH filters so they stay up to date
             est_ekf = self.ekf.update(
                 m.modem_id, m.horizontal_range, m.t_send, m.receiver_pos)
             est_pf = self.pf.update(
@@ -521,7 +577,7 @@ class Simulation:
             pts.append(active_est.position)
         self.cam.auto_update(pts)
 
-        self.t += SIM_DT
+        self.t += self.sim_dt
 
     # ---------- rendering ----------
     def _draw_grid(self):
@@ -539,8 +595,8 @@ class Simulation:
             sx0, sy0 = self.cam.w2s(gx, y0)
             sx1, sy1 = self.cam.w2s(gx, y1)
             is_major = (abs(gx) < step * 0.01) or (abs(gx % major) < step * 0.01)
-            pygame.draw.line(self.screen, GRID_MAJOR if is_major else GRID_MINOR,
-                             (sx0, sy0), (sx1, sy1))
+            c = self.C.get("grid_major", (35, 52, 78)) if is_major else self.C.get("grid_minor", (22, 34, 55))
+            pygame.draw.line(self.screen, c, (sx0, sy0), (sx1, sy1))
             gx += step
 
         gy = gy0
@@ -548,8 +604,8 @@ class Simulation:
             sx0, sy0 = self.cam.w2s(x0, gy)
             sx1, sy1 = self.cam.w2s(x1, gy)
             is_major = (abs(gy) < step * 0.01) or (abs(gy % major) < step * 0.01)
-            pygame.draw.line(self.screen, GRID_MAJOR if is_major else GRID_MINOR,
-                             (sx0, sy0), (sx1, sy1))
+            c = self.C.get("grid_major", (35, 52, 78)) if is_major else self.C.get("grid_minor", (22, 34, 55))
+            pygame.draw.line(self.screen, c, (sx0, sy0), (sx1, sy1))
             gy += step
 
     def _trail(self, trail, color, w=1):
@@ -559,14 +615,28 @@ class Simulation:
         pygame.draw.lines(self.screen, color, False, pts, w)
 
     def draw(self):
-        self.screen.fill(BG)
+        bg = self.C.get("background", (12, 22, 42))
+        sub_col = self.C.get("sub", (50, 220, 120))
+        est_col = self.C.get("estimate", (255, 165, 0))
+        ship_col = self.C.get("ship", (180, 190, 210))
+        front_m = self.C.get("front_modem", (255, 80, 80))
+        back_m = self.C.get("back_modem", (80, 130, 255))
+        fwd_r = self.C.get("fwd_receiver", (255, 230, 80))
+        aft_r = self.C.get("aft_receiver", (80, 255, 200))
+
+        self.screen.fill(bg)
         self._draw_grid()
 
-        for rid in range(2):
+        # Range circles for each receiver × modem combination
+        recv_cols = [fwd_r, aft_r]
+        modem_cols_map = {m["id"]: front_m if i == 0 else back_m
+                         for i, m in enumerate(self.sub.modems)}
+        for rid in range(self.ship.n_receivers):
             rp = self.ship.receiver_positions[rid]
             rx, ry = self.cam.w2s(rp[0], rp[1])
-            rc = FWD_R if rid == 0 else AFT_R
-            for mid, mc in [("front", FRONT_M), ("back", BACK_M)]:
+            rc = recv_cols[rid % len(recv_cols)]
+            for mid in [m["id"] for m in self.sub.modems]:
+                mc = modem_cols_map.get(mid, front_m)
                 key = (rid, mid)
                 if key in self.channel.latest_ranges:
                     r_px = int(self.channel.latest_ranges[key] * self.cam.scale)
@@ -575,22 +645,24 @@ class Simulation:
                         draw_dashed_circle(self.screen, mixed, (rx, ry), r_px)
 
         self._trail(self.ship_trail, (45, 50, 65))
-        self._trail(self.sub_trail, SUB_COL)
-        self._trail(self.est_trail, EST_COL)
+        self._trail(self.sub_trail, sub_col)
+        self._trail(self.est_trail, est_col)
 
         filt = self.active_filter
         est = filt.prev_estimate
         if self.show_ell and est and est.valid:
-            draw_ellipse(self.screen, self.cam, est, filt)
+            draw_ellipse(self.screen, self.cam, est, filt, est_col)
 
-        draw_ship(self.screen, self.cam, self.ship)
+        draw_ship(self.screen, self.cam, self.ship, self.ui.get("colors", {}))
 
+        modem_draw_cols = [front_m] + [back_m] * (self.sub.n_modems - 1)
         draw_torpedo(self.screen, self.cam, self.sub.position,
-                     self.sub.theta, self.sub.L, SUB_COL, (FRONT_M, BACK_M))
+                     self.sub.theta, self.sub.L, sub_col,
+                     modem_draw_cols if self.sub.n_modems > 0 else None)
 
         if est and est.valid:
             draw_torpedo(self.screen, self.cam, est.position,
-                         est.theta, self.sub.L, EST_COL, None)
+                         est.theta, self.sub.L, est_col, None)
             s1 = self.cam.w2s(self.sub.x, self.sub.y)
             s2 = self.cam.w2s(est.x, est.y)
             pygame.draw.line(self.screen, (255, 255, 255), s1, s2, 1)
@@ -610,6 +682,11 @@ class Simulation:
     # ---------- HUD ----------
     def _draw_hud(self):
         W, H = self.win_w, self.win_h
+        txt_col = self.C.get("text", (200, 210, 230))
+        sub_col = self.C.get("sub", (50, 220, 120))
+        est_col = self.C.get("estimate", (255, 165, 0))
+        ship_col = self.C.get("ship", (180, 190, 210))
+
         filt = self.active_filter
         est = filt.prev_estimate
 
@@ -619,10 +696,16 @@ class Simulation:
             neff = self.pf.n_eff
             resp = self.pf.respawn_count
             filt_label = f"PF (N={self.pf.N}, Neff={neff:.0f}, resp={resp})"
+
+        n_rx = self.ship.n_receivers
+        n_tx = self.sub.n_modems
+        cfg_label = f"{self.filter_config_name} ({n_tx}tx/{n_rx}rx)"
+
         L = [
             "=== SHIP & AUV ===",
             f"Time: {self.t:.1f}s   Scale: {self.cam.scale:.2f} px/m",
             f"Camera: {cam_mode}",
+            f"Config: {cfg_label}  (C=cycle)",
             f"Filter: {filt_label}  (T=toggle)",
             "",
             f"--- AUV {'[AUTO]' if self.sub_auto else '[MANUAL: WASD]'} ---",
@@ -641,10 +724,18 @@ class Simulation:
             if len(self.pe_buf) > 10:
                 L.append(f"Avg(50): {_fmt_dist(np.mean(self.pe_buf[-50:]))}")
             if est.covariance is not None:
-                sx = np.sqrt(est.covariance[0,0])
-                sy = np.sqrt(est.covariance[1,1])
-                sv = np.sqrt(est.covariance[2,2] + est.covariance[3,3])
+                sx = np.sqrt(est.covariance[0, 0])
+                sy = np.sqrt(est.covariance[1, 1])
+                sv = np.sqrt(est.covariance[2, 2] + est.covariance[3, 3])
                 L.append(f"Std: {_fmt_dist(sx)} {_fmt_dist(sy)} v={sv:.2f}m/s")
+
+        # Receiver baseline info
+        offsets = self.ship.receiver_offsets
+        if len(offsets) >= 2:
+            baseline = abs(offsets[0] - offsets[-1])
+            bl_str = f"Baseline: {baseline:.0f}m"
+        else:
+            bl_str = f"Receivers: {len(offsets)} (single)"
 
         L += [
             "",
@@ -652,7 +743,7 @@ class Simulation:
             f"Pos: ({_fmt_dist(self.ship.x)}, {_fmt_dist(self.ship.y)})",
             f"Head: {np.degrees(self.ship.theta):.0f}deg  "
             f"Spd: {self.ship.speed:.1f} m/s",
-            f"Baseline: {abs(self.ship.fwd_receiver_offset - self.ship.aft_receiver_offset):.0f}m",
+            bl_str,
             "",
             "--- NOISE MODEL ---",
             f"Range: {self.channel.range_noise_std:.2f}m  "
@@ -667,7 +758,7 @@ class Simulation:
             f"Gate: {filt.rejected_count}",
             "",
             "Scroll:zoom  Mid-drag/Shift-drag:pan",
-            "R:auto-cam  Backspace:reset sim  T:filter",
+            "R:auto-cam  Backspace:reset  T:filter  C:config",
             "F1:AUV auto  F2:Ship auto  P:pattern",
             "WASD:AUV  Arrows:Ship  E/X:depth",
             "N:noise  +/-:lvl  U:ellipse",
@@ -677,7 +768,7 @@ class Simulation:
         if self.paused:
             L.insert(0, "*** PAUSED ***")
 
-        pw, lh = 340, 15
+        pw, lh = 360, 15
         ph = len(L) * lh + 8
         panel = pygame.Surface((pw, ph), pygame.SRCALPHA)
         panel.fill((0, 0, 0, 175))
@@ -690,10 +781,12 @@ class Simulation:
             elif "Err" in line or "Std" in line or "Avg" in line:
                 s = self.font.render(line, True, (255, 200, 100))
             else:
-                s = self.font.render(line, True, TXT)
+                s = self.font.render(line, True, txt_col)
             self.screen.blit(s, (8, y)); y += lh
 
         # Measurements panel (bottom-right)
+        front_m = self.C.get("front_modem", (255, 80, 80))
+        back_m = self.C.get("back_modem", (80, 130, 255))
         if self.recent:
             ns = min(len(self.recent), 8)
             mx = W - 520
@@ -706,8 +799,8 @@ class Simulation:
                                   (100, 200, 255)), (mx, my))
             my += 17
             for m in self.recent[-ns:]:
-                mc = FRONT_M if m.modem_id == "front" else BACK_M
-                rn = "FWD" if m.receiver_id == 0 else "AFT"
+                mc = front_m if m.modem_id == "front" else back_m
+                rn = f"R{m.receiver_id}"
                 flag = " !!OUT" if m.is_outlier else ""
                 txt = (f"{rn}<-{m.modem_id:5s} "
                        f"slant={_fmt_dist(m.slant_range_meas):>8s} "
@@ -744,8 +837,8 @@ class Simulation:
         self.screen.blit(lp, (lx - 2, ly - 4))
         est_label = f"{self.filter_mode} estimate"
         for i, (col, lab) in enumerate([
-            (SUB_COL, "AUV (true)"), (EST_COL, est_label),
-            (SHIP_COL, "Ship"),
+            (sub_col, "AUV (true)"), (est_col, est_label),
+            (ship_col, "Ship"),
         ]):
             yy = ly + i * 16
             pygame.draw.line(self.screen, col, (lx, yy), (lx+20, yy), 2)
@@ -753,17 +846,19 @@ class Simulation:
 
     def _draw_depth_bar(self):
         W, H = self.win_w, self.win_h
+        txt_col = self.C.get("text", (200, 210, 230))
+        depth_col = self.C.get("depth_bar", (40, 80, 160))
         bar_x = W - 30
         bar_y0 = 60
         bar_h = H - 120
         bar_w = 16
         max_depth = max(self.sub.depth + 200, 500.0)
 
-        bg = pygame.Surface((bar_w + 20, bar_h + 30), pygame.SRCALPHA)
-        bg.fill((0, 0, 0, 140))
-        self.screen.blit(bg, (bar_x - 10, bar_y0 - 15))
+        bg_surf = pygame.Surface((bar_w + 20, bar_h + 30), pygame.SRCALPHA)
+        bg_surf.fill((0, 0, 0, 140))
+        self.screen.blit(bg_surf, (bar_x - 10, bar_y0 - 15))
 
-        pygame.draw.rect(self.screen, DEPTH_BAR,
+        pygame.draw.rect(self.screen, depth_col,
                          (bar_x, bar_y0, bar_w, bar_h), 1)
 
         frac = min(self.sub.depth / max_depth, 1.0)
@@ -773,9 +868,9 @@ class Simulation:
                              (bar_x + 1, bar_y0 + 1, bar_w - 2, fill_h))
 
         self.screen.blit(
-            self.font.render("0m", True, TXT), (bar_x - 8, bar_y0 - 14))
+            self.font.render("0m", True, txt_col), (bar_x - 8, bar_y0 - 14))
         self.screen.blit(
-            self.font.render(f"{max_depth:.0f}m", True, TXT),
+            self.font.render(f"{max_depth:.0f}m", True, txt_col),
             (bar_x - 12, bar_y0 + bar_h + 2))
 
         marker_y = bar_y0 + fill_h
@@ -799,24 +894,24 @@ class Simulation:
             ax.yaxis.label.set_color("#b0bec5")
             ax.title.set_color("#64c8ff")
 
-        sub_xy  = np.array(self.hist_sub_xy)  if self.hist_sub_xy  else np.zeros((1,2))
-        est_xy  = np.array(self.hist_est_xy)  if self.hist_est_xy  else np.zeros((1,2))
-        ship_xy = np.array(self.hist_ship_xy) if self.hist_ship_xy else np.zeros((1,2))
+        sub_xy = np.array(self.hist_sub_xy) if self.hist_sub_xy else np.zeros((1, 2))
+        est_xy = np.array(self.hist_est_xy) if self.hist_est_xy else np.zeros((1, 2))
+        ship_xy = np.array(self.hist_ship_xy) if self.hist_ship_xy else np.zeros((1, 2))
 
         ax = axes[0, 0]
-        ax.plot(sub_xy[:,0],  sub_xy[:,1],  color="#32dc78", lw=1.2,
+        ax.plot(sub_xy[:, 0], sub_xy[:, 1], color="#32dc78", lw=1.2,
                 label="AUV (true)", alpha=0.9)
-        ax.plot(est_xy[:,0],  est_xy[:,1],  color="#ffa500", lw=1.2,
+        ax.plot(est_xy[:, 0], est_xy[:, 1], color="#ffa500", lw=1.2,
                 label=f"{self.filter_mode} estimate", alpha=0.9)
-        ax.plot(ship_xy[:,0], ship_xy[:,1], color="#b4bee2", lw=0.8,
+        ax.plot(ship_xy[:, 0], ship_xy[:, 1], color="#b4bee2", lw=0.8,
                 label="Ship", alpha=0.6)
-        ax.plot(sub_xy[0,0],  sub_xy[0,1],  "o", color="#32dc78", ms=7, zorder=5)
-        ax.plot(sub_xy[-1,0], sub_xy[-1,1], "s", color="#32dc78", ms=7, zorder=5)
+        ax.plot(sub_xy[0, 0], sub_xy[0, 1], "o", color="#32dc78", ms=7, zorder=5)
+        ax.plot(sub_xy[-1, 0], sub_xy[-1, 1], "s", color="#32dc78", ms=7, zorder=5)
         if len(est_xy) > 1:
-            ax.plot(est_xy[0,0],  est_xy[0,1],  "o", color="#ffa500", ms=7, zorder=5)
-            ax.plot(est_xy[-1,0], est_xy[-1,1], "s", color="#ffa500", ms=7, zorder=5)
+            ax.plot(est_xy[0, 0], est_xy[0, 1], "o", color="#ffa500", ms=7, zorder=5)
+            ax.plot(est_xy[-1, 0], est_xy[-1, 1], "s", color="#ffa500", ms=7, zorder=5)
         ax.set_xlabel("X (m)"); ax.set_ylabel("Y (m)")
-        ax.set_title(f"Trajectories — {self.filter_mode} (top-down)")
+        ax.set_title(f"Trajectories — {self.filter_mode} [{self.filter_config_name}]")
         ax.set_aspect("equal", adjustable="datalim")
         ax.legend(fontsize=9, facecolor="#1a2740", edgecolor="#364965",
                   labelcolor="#b0bec5")
@@ -825,14 +920,14 @@ class Simulation:
         if len(est_xy) > 10:
             N = min(len(sub_xy), len(est_xy))
             step = max(1, N // 200)
-            sub_s  = sub_xy[::step][:N//step]
-            est_s  = est_xy[::step][:N//step]
+            sub_s = sub_xy[::step][:N//step]
+            est_s = est_xy[::step][:N//step]
             for i in range(len(est_s)):
-                ax.plot([sub_s[i,0], est_s[i,0]], [sub_s[i,1], est_s[i,1]],
+                ax.plot([sub_s[i, 0], est_s[i, 0]], [sub_s[i, 1], est_s[i, 1]],
                         color="#ffffff", alpha=0.08, lw=0.5)
-            ax.plot(sub_s[:,0], sub_s[:,1], color="#32dc78", lw=1.4, alpha=0.9,
+            ax.plot(sub_s[:, 0], sub_s[:, 1], color="#32dc78", lw=1.4, alpha=0.9,
                     label="True")
-            ax.plot(est_s[:,0], est_s[:,1], color="#ffa500", lw=1.4, alpha=0.9,
+            ax.plot(est_s[:, 0], est_s[:, 1], color="#ffa500", lw=1.4, alpha=0.9,
                     label=f"{self.filter_mode}")
         ax.set_xlabel("X (m)"); ax.set_ylabel("Y (m)")
         ax.set_title("True vs Estimated (detail)")
@@ -844,7 +939,7 @@ class Simulation:
         if self.hist_pe:
             ts, errs = zip(*self.hist_pe)
             ax.plot(ts, errs, color="#ffa500", lw=0.8, alpha=0.8)
-            ax.axhline(np.mean(errs[-min(50,len(errs)):]), color="#ff6666",
+            ax.axhline(np.mean(errs[-min(50, len(errs)):]), color="#ff6666",
                        ls="--", lw=1, label=f"mean(last50)={np.mean(errs[-50:]):.1f}m")
             ax.legend(fontsize=9, facecolor="#1a2740", edgecolor="#364965",
                       labelcolor="#b0bec5")
@@ -855,7 +950,7 @@ class Simulation:
         if self.hist_he:
             ts, herrs = zip(*self.hist_he)
             ax.plot(ts, herrs, color="#64c8ff", lw=0.8, alpha=0.8)
-            ax.axhline(np.mean(herrs[-min(50,len(herrs)):]), color="#ff6666",
+            ax.axhline(np.mean(herrs[-min(50, len(herrs)):]), color="#ff6666",
                        ls="--", lw=1,
                        label=f"mean(last50)={np.mean(herrs[-50:]):.0f}\u00b0")
             ax.legend(fontsize=9, facecolor="#1a2740", edgecolor="#364965",
@@ -901,11 +996,12 @@ class Simulation:
             hint = self.bfont.render(
                 "Press ESC / Q / ENTER / SPACE / click to exit", True,
                 (200, 210, 230))
-            bg = pygame.Surface((hint.get_width() + 16, hint.get_height() + 8),
-                                pygame.SRCALPHA)
-            bg.fill((0, 0, 0, 180))
-            self.screen.blit(bg, (self.win_w // 2 - hint.get_width() // 2 - 8,
-                                  self.win_h - 40))
+            bg_surf = pygame.Surface(
+                (hint.get_width() + 16, hint.get_height() + 8), pygame.SRCALPHA)
+            bg_surf.fill((0, 0, 0, 180))
+            self.screen.blit(bg_surf,
+                             (self.win_w // 2 - hint.get_width() // 2 - 8,
+                              self.win_h - 40))
             self.screen.blit(hint,
                              (self.win_w // 2 - hint.get_width() // 2,
                               self.win_h - 36))
@@ -919,10 +1015,14 @@ class Simulation:
             self.update()
             self.draw()
             pygame.display.flip()
-            self.clock.tick(FPS)
+            self.clock.tick(self.fps)
         self._show_end_screen()
         pygame.quit()
 
 
 if __name__ == "__main__":
-    Simulation().run()
+    parser = argparse.ArgumentParser(description="Acoustic Positioning Sim")
+    parser.add_argument("--config", default="2_receivers",
+                        help="Filter config name (e.g. 2_receivers, 1_receiver)")
+    args = parser.parse_args()
+    Simulation(filter_config_name=args.config).run()

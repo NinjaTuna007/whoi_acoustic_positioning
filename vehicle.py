@@ -2,19 +2,19 @@
 Vehicle models for the acoustic positioning simulation.
 
 Two rigid bodies in 2D horizontal plane:
-  1. Submarine (torpedo AUV): ~1m long, modems at bow and stern, can dive to km depth
-  2. Ship (mother ship): ~30m long, hydrophone receivers at bow and stern, surface only
+  1. Submarine (torpedo AUV): configurable modems along hull, can dive to km depth
+  2. Ship (mother ship): configurable hydrophone receivers, surface only
 
 Both use the unicycle model for horizontal motion: (x, y, theta, speed, omega).
 Depth is a separate scalar attribute (positive = deeper).
 """
 
 import numpy as np
-from typing import List
+from typing import List, Optional
 
 
 class Vehicle:
-    """Generic rigid body with 2D horizontal motion + depth."""
+    """Generic rigid body with 2D horizontal motion + depth + configurable modems."""
 
     def __init__(
         self,
@@ -24,6 +24,7 @@ class Vehicle:
         speed: float = 1.5,
         length: float = 1.0,
         depth: float = 0.0,
+        modems: Optional[List[dict]] = None,
     ):
         self.x = x
         self.y = y
@@ -33,6 +34,16 @@ class Vehicle:
         self.L = length
         self.depth = depth          # metres below surface (positive down)
         self.depth_rate = 0.0       # m/s  (positive = diving)
+
+        # Modem configuration: list of {"id": str, "offset": float}
+        # Default: front (+L/2) and back (-L/2) if not specified
+        if modems is not None:
+            self.modems = modems
+        else:
+            self.modems = [
+                {"id": "front", "offset": length / 2.0},
+                {"id": "back",  "offset": -length / 2.0},
+            ]
 
     @property
     def position(self) -> np.ndarray:
@@ -55,13 +66,23 @@ class Vehicle:
     def stern_pos(self) -> np.ndarray:
         return self.point_at_offset(-self.L / 2.0)
 
+    def modem_positions(self) -> dict:
+        """Return {modem_id: world_position_2d} for all modems."""
+        return {m["id"]: self.point_at_offset(m["offset"]) for m in self.modems}
+
     @property
     def front_modem_pos(self) -> np.ndarray:
-        return self.bow_pos
+        """Convenience: position of the first modem (typically 'front')."""
+        return self.point_at_offset(self.modems[0]["offset"])
 
     @property
     def back_modem_pos(self) -> np.ndarray:
-        return self.stern_pos
+        """Convenience: position of the last modem (typically 'back')."""
+        return self.point_at_offset(self.modems[-1]["offset"])
+
+    @property
+    def n_modems(self) -> int:
+        return len(self.modems)
 
     def update(self, dt: float):
         """Advance state by dt seconds (unicycle + depth)."""
@@ -77,10 +98,8 @@ class Vehicle:
 
 class Ship(Vehicle):
     """
-    Mother ship with two hydrophone receivers mounted on the hull.
+    Mother ship with configurable hydrophone receivers mounted on the hull.
     Always at the surface (depth=0).
-
-    Typical: 30m ship, receivers at +10m and -10m = 20m baseline.
     """
 
     def __init__(
@@ -90,32 +109,33 @@ class Ship(Vehicle):
         theta: float = 0.0,
         speed: float = 0.5,
         length: float = 30.0,
-        fwd_receiver_offset: float = 10.0,
-        aft_receiver_offset: float = -10.0,
+        receiver_offsets: Optional[List[float]] = None,
     ):
         super().__init__(x=x, y=y, theta=theta, speed=speed, length=length, depth=0.0)
-        self.fwd_receiver_offset = fwd_receiver_offset
-        self.aft_receiver_offset = aft_receiver_offset
+        self.receiver_offsets = receiver_offsets if receiver_offsets is not None else [10.0, -10.0]
 
     def update(self, dt: float):
         super().update(dt)
         self.depth = 0.0  # always surface
 
     @property
+    def n_receivers(self) -> int:
+        return len(self.receiver_offsets)
+
+    @property
     def receiver_positions(self) -> List[np.ndarray]:
-        """Current world positions of both hydrophone receivers (2D)."""
-        return [
-            self.point_at_offset(self.fwd_receiver_offset),
-            self.point_at_offset(self.aft_receiver_offset),
-        ]
+        """Current world positions of all hydrophone receivers (2D)."""
+        return [self.point_at_offset(o) for o in self.receiver_offsets]
 
     @property
     def fwd_receiver_pos(self) -> np.ndarray:
-        return self.point_at_offset(self.fwd_receiver_offset)
+        """Convenience: first receiver position."""
+        return self.point_at_offset(self.receiver_offsets[0])
 
     @property
     def aft_receiver_pos(self) -> np.ndarray:
-        return self.point_at_offset(self.aft_receiver_offset)
+        """Convenience: last receiver position."""
+        return self.point_at_offset(self.receiver_offsets[-1])
 
 
 class ScriptedTrajectory:
@@ -132,19 +152,17 @@ class ScriptedTrajectory:
         elif self.pattern == "straight":
             return 0.0
         elif self.pattern == "lawnmower":
-            # Realistic lawnmower: 30s straight legs, ~4s 180-degree turns
-            # alternating left/right.  At speed 1.5 m/s, each leg ≈ 45 m.
             leg_time = 30.0
-            turn_time = 4.0              # π rad at π/turn_time ≈ 0.785 rad/s
-            cycle = leg_time + turn_time  # one leg + one U-turn
-            full_cycle = 2 * cycle        # two legs = one left turn + one right turn
+            turn_time = 4.0
+            cycle = leg_time + turn_time
+            full_cycle = 2 * cycle
             phase = t % full_cycle
-            turn_rate = np.pi / turn_time  # ≈ 0.785 rad/s → 180° in turn_time
+            turn_rate = np.pi / turn_time
             if leg_time <= phase < leg_time + turn_time:
-                return turn_rate           # left U-turn
+                return turn_rate
             elif leg_time + cycle <= phase < full_cycle:
-                return -turn_rate          # right U-turn
-            return 0.0                     # straight leg
+                return -turn_rate
+            return 0.0
         elif self.pattern == "slow_circle":
             return 0.03
         elif self.pattern == "drift":
