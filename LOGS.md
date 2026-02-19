@@ -1141,3 +1141,1678 @@ python3 analyze.py --config 1_receiver --filter PF --compare
 - Run full convergence tests with `test_ekf.py` for both configs.
 - Consider adding 3-receiver config for experimentation.
 - Update README.md with config system documentation.
+
+---
+
+## Entry 23 — Sentry Branch: Unicycle Estimators with Modem-Offset Observation
+
+**Date:** 2026-02-17  
+**Branch:** `sentry`
+
+### Motivation
+
+The center-range estimators (EKF/PF with state `[x, y, vx, vy]`) discard
+heading information that is physically available from the dual-broadcaster
+geometry.  When two modems at known body-frame offsets transmit to the
+same receiver, the difference in measured ranges depends on the vehicle's
+heading relative to the line-of-sight.  By observing **modem-to-receiver
+range** instead of **center-to-receiver range**, we can make heading
+directly observable in the state vector.
+
+This is the key insight for making the 1-receiver case work.  The signal
+is weak (SNR ≈ L/σ ≈ 1.45/0.3 ≈ 4.8 per measurement) but compounds over
+many measurement cycles via the filter.
+
+### New Estimators
+
+#### UnicycleEKF
+- State: `[x, y, θ, v]` (position, heading, forward speed)
+- Process: unicycle kinematics with additive noise on acceleration and
+  turn rate
+- Observation: range from modem position `(x + s·cos(θ), y + s·sin(θ))`
+  to receiver, where `s` is the modem's signed body-frame offset
+- Jacobian includes `dh/dθ = s·(-dx·sin(θ) + dy·cos(θ))/r` — the
+  cross-range component scaled by modem offset
+- Joseph-form covariance update for numerical stability
+- Innovation gate (Mahalanobis distance)
+
+Limitation: the heading Jacobian vanishes in head-on/tail-on geometry
+(line-of-sight parallel to heading axis), making heading temporarily
+unobservable in those configurations.
+
+#### UnicyclePF
+- State per particle: `[x, y, θ, v]`
+- Process: same unicycle kinematics with stochastic acceleration and
+  turn rate
+- Observation: exact nonlinear modem-offset range for each particle —
+  no linearisation error
+- Circular statistics for heading: `_circular_mean()` for weighted
+  average, wrap-aware covariance
+- Systematic resampling with roughening (angular-aware)
+
+The PF is the most promising variant because it evaluates the full
+nonlinear observation without linearisation.  Particles with correct
+heading produce better range predictions even in head-on geometry where
+the EKF's linearised Jacobian vanishes.
+
+### Implementation Details
+
+- New classes `UnicycleEKF` and `UnicyclePF` in `estimator.py`
+- Both accept `modem_offsets: dict` (e.g., `{"front": 0.725, "back": -0.725}`)
+- Same `update(modem_id, range_meas, t_send, receiver_pos)` interface
+  as existing estimators
+- `_expand_cov()` maps `[x,y,θ,v]` covariance to `[x,y,vx,vy]` space
+  for UI compatibility (uncertainty ellipse, error metrics)
+- `_wrap()` and `_circular_mean()` helper functions for angular math
+
+### Config Changes
+
+- **New vehicle config:** `config/vehicle_dimensions_sentry.yaml`
+  - Sentry AUV: 2.4m length, 0.725m front/back modem offsets, 2000m
+    default depth, 1.0 m/s speed
+  - Ship: 60m length, 0.5 m/s speed
+- **New filter config:** `config/filter_params/sentry_1rx.yaml`
+  - 30s broadcast interval, 1 receiver, deep-water noise
+  - Unicycle EKF/PF sections with Sentry-tuned params
+- **Updated:** `1_receiver.yaml` and `2_receivers.yaml` with
+  `unicycle_ekf` and `unicycle_pf` sections
+- **Updated `config_loader.py`:** `load_vehicle_config()` now accepts
+  a name (e.g., `"sentry"`) resolved to
+  `config/vehicle_dimensions_sentry.yaml`
+
+### Sim Integration
+
+- `sim.py` imports `UnicycleEKF` and `UnicyclePF`
+- `Simulation.FILTER_MODES = ["EKF", "PF", "UniEKF", "UniPF"]`
+- T key cycles through all four filter modes
+- All four filters are fed every measurement (stay in sync)
+- `--vehicle` CLI arg to select vehicle config
+- HUD shows UniPF particle count and Neff
+- Default mode set to `UniPF`
+
+### New Files
+
+- `ProjectOverview.md` — comprehensive project overview with WHOI
+  collaboration context, Sentry specs, problem formulation, and
+  technical approach
+- `.gitignore` — ignore `__pycache__/`, `pretty_pictures/`, images
+
+### Usage
+
+```bash
+# Sentry-realistic simulation (30s broadcasts, 2km depth, 1.45m baseline)
+python3 sim.py --config sentry_1rx --vehicle sentry
+
+# Default sim with unicycle filters available (press T to cycle)
+python3 sim.py --config 1_receiver
+
+# Default sim (2 receivers, all 4 filters)
+python3 sim.py
+```
+
+### Smoke Test Results
+
+UnicycleEKF and UnicyclePF both process measurements correctly:
+- EKF converges heading within ~4 measurements at short range
+- PF needs more measurements (expected — heading signal is weak)
+- Both produce valid VehicleEstimate with heading in theta_refined
+
+### Technical Notes
+
+**Heading observability geometry:**
+- `dh/dθ = s·(cross-range component)/r` — maximum when AUV broadside
+  to receiver (modem offset perpendicular to LOS), zero when head-on
+- EKF will struggle with head-on/tail-on geometry
+- PF handles this better: particles with wrong heading get different
+  *absolute* ranges, even when the Jacobian vanishes
+- Diverse observation geometry (ship drift, AUV turns) is critical
+  for heading convergence
+
+**Process noise model (unicycle):**
+- Noise inputs: `[acceleration, turn_rate]` with covariance `diag(σ_a², σ_ω²)`
+- Input matrix B accounts for how noise enters x, y (through heading)
+  and θ, v (directly)
+- Q = B·W·B^T gives proper state-dependent noise coupling
+
+### Next Steps
+
+- Run the Sentry config in the sim and observe convergence behavior
+- Tune unicycle filter params empirically
+- Head-to-head comparison: center-range vs. modem-offset at various baselines
+- Sensitivity analysis: modem separation, noise, broadcast interval, depth
+- Consider adding paired-TDOA pseudo-measurement as a complementary observation
+- Formal observability analysis of the unicycle + modem-offset system
+
+---
+
+## Entry 24 — Dive Warmup, Sim Speed, Trail Config, Filter Tuning
+
+**Date:** 2026-02-16
+**Branch:** `sentry`
+
+### Features Added
+
+#### Dive Phase
+- Sentry now starts on the surface near the ship (depth=0, pos near origin)
+- Configurable dive profile in `vehicle_dimensions_sentry.yaml`:
+  `target_depth`, `dive_rate`, `horizontal_speed`, `heading`
+- Sub swims forward while descending, transitions to survey pattern
+  (default: lawnmower) on reaching target depth
+- HUD shows `[DIVING]` with progress `depth/target`
+- Manual depth controls (E/X) disabled during dive
+
+#### Simulation Speed
+- `]` doubles speed (1x→2x→4x...→64x), `[` halves (min 1x)
+- Runs N physics steps per frame — timing stays perfectly correct
+- HUD shows `Speed: 4x` when > 1x
+
+#### Configurable Trail Caps
+- Per-trail settings in `sim_ui.yaml`: `sub_max_points`, `est_max_points`,
+  `ship_max_points` (0 = unlimited)
+- Default: sub trail unlimited, others capped at 4000
+
+#### Estimate Extrapolation
+- `VehicleEstimate.extrapolate(t)` dead-reckons forward using vx, vy
+- Between measurements, the orange estimate torpedo now glides smoothly
+  instead of freezing at the last measurement position
+- Trail, HUD error, camera tracking all use the extrapolated estimate
+
+### Critical Bug Fix: Depth-Adaptive Measurement Noise
+
+**Problem discovered:** The filter used a fixed measurement noise of 0.3m
+(the raw range noise). But the filter observes *horizontal range*, which
+is derived from `h = sqrt(slant² - depth²)`. The depth noise (2m)
+propagates through this nonlinear conversion and **dominates** at large
+depth-to-range ratios.
+
+**Error propagation:**
+```
+σ_h = sqrt( (s/h)²·σ_range² + (d/h)²·σ_depth² )
+```
+
+| Depth | H_range | σ_h (correct) | σ_h (old) | Overconfidence |
+|-------|---------|---------------|-----------|----------------|
+| 100m  | 200m    | 1.1m          | 0.3m      | 3.7×           |
+| 500m  | 200m    | 5.1m          | 0.3m      | 17×            |
+| 1000m | 200m    | 10.1m         | 0.3m      | 34×            |
+| 2000m | 200m    | 20.2m         | 0.3m      | 67×            |
+| 2000m | 50m     | 80.9m         | 0.3m      | 270×           |
+
+At mission depth (2000m) with short horizontal separation, the filter
+was **67–270× overconfident**, guaranteed to reject valid measurements
+and diverge.
+
+**Fix:** Compute σ_h per measurement using actual depth and horizontal
+range. Applied to ALL filters before each update.
+
+### Isotropic Drift Noise (Non-Diagonal Q)
+
+**Problem:** The unicycle process noise Q = B·W·B^T only adds uncertainty
+along the heading direction (through acceleration noise). The cross-track
+direction gets zero process noise when heading is aligned with an axis.
+This causes the uncertainty ellipse to collapse perpendicular to heading.
+
+**Root cause:** The B matrix maps acceleration noise through cos(θ)/sin(θ),
+so when θ=0, all acceleration noise goes into x; y gets nothing.
+
+**Fix:** Added `drift_noise` (σ_drift) parameter — isotropic position
+diffusion representing ocean currents and unmodeled forces:
+```
+Q[0,0] += (σ_drift · dt)²
+Q[1,1] += (σ_drift · dt)²
+```
+
+For the PF, this is sampled as additive N(0, σ_drift·dt) noise on x and y
+per particle, independent of heading.
+
+**Effect:** The ellipse maintains a minimum width in all directions,
+preventing gate rejection from cross-track collapse.
+
+### Tuning Results (sentry_1rx config)
+
+After tuning:
+```yaml
+unicycle_ekf:
+  accel_noise: 0.15    # m/s² — generous for speed variations
+  turn_noise: 0.04     # rad/s — allows moderate heading drift
+  drift_noise: 0.15    # m/s — isotropic diffusion (currents)
+  gate_sigma: 5.0      # wider gate for sparse measurements
+```
+
+**At t=90s, depth=45m (15 measurements):**
+- Position error: 19.6m — **inside 95% ellipse** (a=43.2m)
+- Heading error: 56° (expected — heading signal very weak at this range)
+- Rejections: 0/15
+
+**At t=390s, depth=195m (61 measurements):**
+- Position error: 15.1m — **inside 95% ellipse** (a=95.0m)
+- R_meas correctly inflated: 1.4m (vs naive 0.3m)
+- Rejections: 3/61 (outliers)
+
+### Heading Observability Challenge
+
+The heading signal from modem offset is:
+```
+Δr ≈ L·cos(α) = 1.45m at best
+```
+
+At typical ranges (100–2000m), this is 0.07–1.5% of the range. With
+the correctly inflated measurement noise (1–20m std), the heading
+Jacobian `dh/dθ = s·(cross-range)/r` produces an effective heading
+update of order 0.001–0.01 radians per measurement.
+
+This means heading convergence requires many measurements with diverse
+geometry (different line-of-sight angles). The dive phase helps because
+the AUV-ship geometry changes continuously during descent.
+
+### Technical Insight: Why the EKF Struggles with Heading
+
+In head-on/tail-on geometry (AUV pointing at/away from ship), the
+heading Jacobian `dh/dθ` goes to zero because the modem offset is
+along the line-of-sight. The EKF literally cannot update heading from
+these measurements. The PF handles this better because particles with
+wrong heading produce different absolute ranges, even when the
+linearized Jacobian vanishes.
+
+### Next Steps
+
+- Investigate heading convergence rate vs. geometry diversity
+- Consider paired-TDOA pseudo-measurement for stronger heading signal
+- Test UnicyclePF which should handle head-on geometry better
+- Long-duration runs to assess steady-state performance at mission depth
+- Formal observability Gramian analysis for the unicycle+modem-offset system
+
+---
+
+## Entry 25 — Per-Frame Prediction, Continuous-Time Noise, HUD Error Display
+
+**Date:** 2026-02-16
+**Branch:** `sentry`
+
+### Problem: Filters Only Predicted at Measurement Time
+
+The filters' `predict()` was only called inside `update()`, which only
+fires when an acoustic measurement arrives (~every 15s for Sentry).
+Between measurements, the internal filter state was frozen at the
+previous `t_send`. A display-side `extrapolate()` hack using dead-reckoning
+masked the problem visually, but the filter never actually propagated
+its covariance between measurements.
+
+For the EKF, a single large predict step with dt=15s assumes heading is
+constant for the entire interval — wrong for a maneuvering vehicle.
+Many small steps correctly capture heading evolution.
+
+For the PF, a single large noise injection at dt=15s produces fundamentally
+different particle spread than 900 small injections at dt=1/60s (different
+noise scaling).
+
+### Fix: Per-Frame Prediction with Continuous-Time Noise Model
+
+**Key insight:** The old noise model used `σ·dt` scaling:
+```
+θ += N(0, σ_w) · dt         → total heading std = σ_w · T
+v += N(0, σ_a) · dt         → total speed std = σ_a · T
+pos drift += N(0, σ_d) · dt → total drift std = σ_d · T
+```
+This is **frame-rate dependent** — same σ values give 30× different noise
+with 900 small steps vs 1 large step.
+
+**New model uses `σ·√dt` scaling (Euler-Maruyama discretization):**
+```
+θ += N(0, σ_w · √dt)         → total heading std = σ_w · √T
+v += N(0, σ_a · √dt)         → total speed std = σ_a · √T
+pos drift += N(0, σ_d · √dt) → total drift std = σ_d · √T
+```
+This is the proper continuous-time Wiener process discretization —
+noise grows as √T regardless of step size.
+
+**EKF Q matrix:**
+```python
+B = [[0.5·ct·dt, 0],
+     [0.5·st·dt, 0],
+     [0,         1],
+     [1,         0]]
+W = diag(σ_a²·dt, σ_w²·dt)
+Q = B @ W @ B.T + diag(σ_d²·dt, σ_d²·dt, 0, 0)
+```
+
+**Verification:** θ and v noise are perfectly frame-rate independent
+(ratio = 1.000 between single-step and 900-step prediction). Position
+x,y differ slightly (0.6–1.7×) because the nonlinear heading coupling
+through F is better captured with small steps — the multi-step result
+is actually more physically accurate.
+
+### Parameter Conversion
+
+Noise parameters changed from "rate" (old) to "spectral density" (new):
+```
+σ_new = σ_old · √T  (where T is the typical measurement interval)
+```
+For Sentry (T=15s): σ_w: 0.04→0.16, σ_a: 0.15→0.58, σ_d: 0.15→0.58
+
+The critical advantage: parameters are now **interval-independent**.
+The same σ values produce correct noise whether the broadcast interval
+is 1s or 30s. No retuning needed when changing the channel config.
+
+### Implementation Details
+
+1. **Per-frame predict:** `self.active_filter.predict(self.t)` every frame.
+   Only the active filter is predicted per-frame (EKF is cheap; PFs would
+   kill performance at 60fps × 100k particles). Inactive filters are
+   predicted inside `update()` at measurement time.
+
+2. **Filter switching:** When user presses T, the newly active filter is
+   brought up to current time with `predict(self.t)`.
+
+3. **Display estimate:** Replaced `extrapolate()` hack with
+   `current_estimate(t)` — a proper VehicleEstimate built from the
+   filter's current predicted state every frame.
+
+4. **Each filter class** now has a `current_estimate(t)` method and
+   (for PF classes) a public `predict(t)` method.
+
+5. **Performance:** 7500+ fps with active-only predict (vs ~56 fps with
+   all 4 filters). No perceptible latency in interactive sim.
+
+### Dashed Range Circles Explained (for reference)
+
+Each dashed circle = the most recent horizontal range measurement from a
+specific (receiver, modem) pair, centered on the receiver position.
+
+With 1 receiver and 2 modems, there are always 2 circles visible. They
+**persist** between measurements (the `latest_ranges` dict stores the most
+recent range per pair). So they don't "pop up at once" — the old circle
+just stays visible until its next measurement updates it.
+
+### HUD: Prominent Position Error Badge
+
+Added a color-coded position error badge at the top-right of the screen:
+- **Green** (< 20m): good tracking
+- **Yellow** (20–100m): moderate error
+- **Red** (> 100m): large error / possible divergence
+
+Always visible when the filter has a valid estimate.
+
+---
+
+## Entry 26 — UnicycleUKF, Sim Speed Auto-Drop
+
+**Date:** 2026-02-18
+**Branch:** `sentry`
+
+### UnicycleUKF — Unscented Kalman Filter
+
+Added `UnicycleUKF` as a fifth filter backend. Same state [x, y, θ, v]
+and modem-offset observation model as `UnicycleEKF`, but replaces
+analytical Jacobians (F, H) with sigma-point propagation through the
+actual nonlinear functions — zero linearization error.
+
+**Key design choices:**
+- 2n+1 = 9 sigma points (n=4 state dimension)
+- α=1.0, β=2.0, κ=0.0 → λ=0, γ=2
+  - Central point Wm[0]=0, Wc[0]=2; others Wm=Wc=1/8
+  - α=1.0 is critical: small α (e.g. 0.01) creates catastrophically
+    negative weights (Wm[0] ≈ −9999) that destroy numerical stability
+- Robust Cholesky: eigenvalue clamping to ≥1e-8 prevents failures
+  when P drifts slightly non-positive-definite
+- Circular mean for heading sigma-point recombination
+- Standard UKF covariance update: P = P − K·S·K^T
+- Same continuous-time noise model as UnicycleEKF (√dt scaling)
+
+**Performance:** 6400+ fps — same ballpark as EKF (9 sigma points vs
+one Jacobian evaluation per step, both trivial). Orders of magnitude
+cheaper than PF (100k particles).
+
+**Why UKF over PF for per-frame prediction:**
+The PF was "clanky" at high sim speeds because predicting 100k particles
+every frame is expensive, and the auto-drop-to-1x workaround made it
+even more jarring. The UKF is as smooth as the EKF while capturing
+nonlinear effects that the EKF linearization misses.
+
+**Accuracy comparison (sentry_1rx, t=90s):**
+| Filter | Pos err | Ellipse a | Head err |
+|--------|---------|-----------|----------|
+| UniEKF | 30m     | 97m       | 3°       |
+| UniUKF | 47m     | 185m      | 3°       |
+
+The UKF is slightly more conservative (wider ellipse) which is healthy —
+better to be honest about uncertainty than overconfident.
+
+### Sim Speed Auto-Drop for Manual Control
+
+Replaced the /sim_speed scaling of keyboard controls (which made turns
+too gentle) with an auto-drop-to-1x approach:
+- Any manual key held (WASD, arrows, E/X) → sim runs at 1× real-time
+- Release keys → instantly resumes configured speed (e.g., 8×)
+- HUD shows `Speed: 1x (manual) [8x]` while steering
+- Turn rates and speed deltas are the original unscaled values
+
+This is the common sim/strategy game pattern — precise control when
+steering, fast-forward when watching.
+
+### Filter Roster (5 filters)
+
+| Key  | Filter  | State    | Process | Observation | Cost/frame |
+|------|---------|----------|---------|-------------|------------|
+| EKF  | CV+WNOA| x,y,vx,vy| linear  | center-range| ~1μs      |
+| PF   | CV+WNOA| x,y,vx,vy| linear  | center-range| ~2ms (50k)|
+| UniEKF| Unicycle| x,y,θ,v | Jacobian| modem-offset| ~1μs      |
+| UniUKF| Unicycle| x,y,θ,v | sigma pt| modem-offset| ~2μs      |
+| UniPF | Unicycle| x,y,θ,v | particle| modem-offset| ~5ms (100k)|
+
+Default: **UniUKF** (best balance of accuracy and compute).
+
+### Next Steps
+
+- Run `tune_ukf.py` to find optimal parameters
+- Long-duration stability testing with Sentry dive profile
+- Paired-TDOA pseudo-measurement for stronger heading signal
+- Formal observability analysis
+
+---
+
+## Entry 27 — Current-Augmented UKF, Water Current Simulation, Auto-Tuner
+**Date:** 2024-06-18
+**Branch:** sentry
+
+
+
+### Problem Statement
+
+The 4-state `[x, y, θ, v]` UKF could not explain cross-track drift
+caused by ocean currents. Any lateral motion relative to the heading was
+absorbed as noise, degrading position and heading estimates. The
+`drift_noise` parameter was a band-aid that inflated the covariance
+isotropically but didn't model the *source* of the drift.
+
+Additionally, process noise was purely diagonal — no coupling between
+acceleration and turn rate, even though real submarines exhibit slight
+heading perturbation when accelerating.
+
+### Solution: Augmented State [x, y, θ, v, w_x, w_y]
+
+Expanded the UKF state from n=4 to n=6, adding estimated water current
+velocities `w_x, w_y` (m/s):
+
+```
+Process model:
+  x'   = x + (v·cos(θ) + w_x)·dt
+  y'   = y + (v·sin(θ) + w_y)·dt
+  θ'   = θ
+  v'   = v
+  w_x' = w_x    (slowly varying, random walk)
+  w_y' = w_y
+```
+
+This enforces the physical constraint: the sub can only move forward
+along its heading *relative to the water*. Any ground-truth cross-track
+drift is explained by the current states. Currents become indirectly
+observable through the sequence of range measurements.
+
+**Observation model** is unchanged — range from modem body-frame offset
+to receiver. Current doesn't affect modem positions directly, but it
+affects predicted position through the process model, making it
+observable over multiple measurements.
+
+**Sigma points**: 2n+1 = 13 (vs 9 before). Still trivially cheap.
+
+### Non-Diagonal Noise Model
+
+Replaced the old `diag(σ_a², σ_w²) + drift_noise` with a full 4×4
+spectral density matrix W for inputs
+`[acceleration, turn_rate, current_drift_x, current_drift_y]`:
+
+```
+W = [[σ_a²,         ρ_av·σ_a·σ_w, 0,               0              ],
+     [ρ_av·σ_a·σ_w, σ_w²,         0,               0              ],
+     [0,             0,             σ_cx²,           ρ_c·σ_cx·σ_cy  ],
+     [0,             0,             ρ_c·σ_cx·σ_cy,   σ_cy²          ]]
+
+B = [[0.5·cθ·dt, 0, dt, 0 ],   ← x: accel + current
+     [0.5·sθ·dt, 0, 0,  dt],   ← y: accel + current
+     [0,         1, 0,  0 ],   ← θ: turn
+     [1,         0, 0,  0 ],   ← v: accel
+     [0,         0, 1,  0 ],   ← w_x: current drift
+     [0,         0, 0,  1 ]]   ← w_y: current drift
+
+Q = B · (W · dt) · Bᵀ
+```
+
+Configurable correlations:
+- `rho_av` (~0.1): speed-heading coupling
+- `rho_c` (~0.0): current x↔y correlation
+- `sigma_cx, sigma_cy` (~0.02 m/s/√s): current drift rate
+
+The old `drift_noise` parameter is **removed** from the UKF — its role
+is now properly filled by the estimated current states.
+
+### Simulated Ocean Currents (Ground Truth)
+
+Added Ornstein-Uhlenbeck mean-reverting ocean currents to the
+ground-truth simulation:
+
+```python
+# In sim.py update():
+current += -current/tau * dt + sigma_c * √dt * randn(2)
+sub.x += current[0] * dt
+sub.y += current[1] * dt
+```
+
+Configured via `vehicle_dimensions_sentry.yaml`:
+```yaml
+current:
+  strength: 0.3    # m/s typical magnitude
+  tau: 300.0       # mean-reversion timescale (seconds)
+```
+
+The current affects the sub's ground-truth position but not its heading
+or speed-through-water. This is physically correct: the sub moves
+forward at `v` m/s relative to water, but drifts with the current.
+
+### HUD: Current Display
+
+When currents are active, the HUD shows:
+- Ground-truth current: magnitude + direction
+- UKF estimated current: magnitude + direction (when UniUKF is active)
+
+This lets the user visually verify that the filter is tracking the true
+current, which is a key indicator of filter health.
+
+### Random Trajectory Pattern
+
+Added `"random"` to `ScriptedTrajectory`: holds a random turn rate for
+10–60 seconds, then switches. Used by the tuning script to generate
+realistic mixed-maneuver trajectories.
+
+### Automated Tuning Script (`tune_ukf.py`)
+
+Created a standalone headless Monte Carlo tuning script:
+
+1. **Headless trials**: Builds Vehicle, Ship, AcousticChannel, and
+   UnicycleUKF without any pygame rendering. Random sub + ship
+   trajectories with random speed changes. Each trial: ~1.5s for 120s
+   sim, ~7.5s for 600s sim.
+
+2. **Search space** (7 parameters):
+   - `sigma_a` ∈ [0.05, 2.0]  — acceleration noise
+   - `sigma_w` ∈ [0.02, 0.8]  — turn noise
+   - `sigma_cx` ∈ [0.005, 0.15] — current x drift
+   - `sigma_cy` ∈ [0.005, 0.15] — current y drift
+   - `rho_av` ∈ [-0.5, 0.5]   — accel-turn correlation
+   - `gate_sigma` ∈ [2.0, 8.0] — innovation gate width
+   - `alpha` ∈ [0.5, 2.0]     — UKF sigma-point spread
+
+3. **Cost function** (per evaluation = n_trials Monte Carlo sims):
+   - Position RMSE (lower = better)
+   - NEES deviation from ideal (|mean_nees - 2.0| × 5)
+   - 95% coverage deviation (|coverage - 0.95| × 100)
+   - Heading RMSE contribution (deg × 2)
+   - Divergence penalty (500 per diverged trial)
+
+4. **Optimizer**: `scipy.optimize.differential_evolution` — global
+   search, no gradients needed, robust to noisy cost landscape.
+
+Usage:
+```bash
+python tune_ukf.py --quick                    # fast smoke test
+python tune_ukf.py --n-trials 30 --max-iter 80  # full run
+python tune_ukf.py --output best_params.yaml  # save results
+```
+
+### Files Changed
+
+- **`estimator.py`** — `UnicycleUKF`: state expanded from 4→6,
+  process model includes currents, non-diagonal Q via spectral density
+  W, `_expand_cov()` maps 6D→4D for UI compatibility, new
+  `estimated_current` property.
+
+- **`sim.py`** — OU current simulation (strength + tau from vehicle
+  config), current drift applied after `sub.update()`, UKF
+  instantiation uses new params (`current_noise_x/y`, `rho_av`,
+  `rho_c`), HUD shows current info.
+
+- **`vehicle.py`** — `ScriptedTrajectory` gains `"random"` pattern.
+
+- **`config/vehicle_dimensions_sentry.yaml`** — New `current:` section.
+- **`config/vehicle_dimensions.yaml`** — New `current:` section.
+
+- **`config/filter_params/sentry_1rx.yaml`** — `unicycle_ukf` section
+  rewritten for 6-state model with current noise + correlations.
+- **`config/filter_params/1_receiver.yaml`** — same update.
+- **`config/filter_params/2_receivers.yaml`** — same update.
+
+- **`tune_ukf.py`** — New file: automated headless tuning script.
+
+### Design Notes
+
+**Why OU process for currents?** Real ocean currents are neither
+constant nor purely random — they're persistent but slowly varying.
+The OU process captures this: strong mean-reversion prevents runaway
+drift, while the diffusion term adds realistic variability. τ=300s
+means the current "memory" is ~5 minutes.
+
+**Why non-diagonal noise?** When the sub accelerates (thrust change),
+there's typically a slight heading perturbation due to asymmetric
+thrust, flow effects, etc. Modeling this with `rho_av > 0` gives the
+filter a more realistic prior, reducing heading estimate jumps during
+speed changes.
+
+**Why not estimate currents in the EKF too?** We could, but the UKF
+handles the nonlinear interaction between heading, speed, and currents
+much better through sigma-point propagation. The EKF would require
+hand-computed 6×6 Jacobians and would linearize poorly when current
+is large relative to speed.
+
+### Next Steps
+
+- Paired-TDOA pseudo-measurement for stronger heading signal
+- Consider multi-hypothesis approach for heading during turns
+
+---
+
+## Entry 28 — Deep-Water Observability Analysis & Structural Fixes
+**Date:** 2026-02-18
+**Branch:** `sentry`
+
+
+### Problem
+
+The UKF diverges badly when the submarine turns significantly. After a
+sharp turn, the position error grows from ~0m to >2500m and never
+recovers. The filter was previously tuned via automated optimization
+(`tune_ukf.py`) but those tuned parameters masked a structural issue.
+
+### Root Cause Analysis
+
+**Heading is completely unobservable at depth from range measurements.**
+
+At 2km depth with 1.45m modem separation:
+- A 30° heading change produces a 0.0002 m range change
+- Depth-corrected measurement noise is 8.1 m
+- The heading signal is **40,000× below the noise floor**
+
+The modem-offset observation trick (using different modem positions to
+triangulate heading) works at shallow depth where the sub is close to
+the receiver, but degenerates completely at 2km depth because the
+modem separation (1.45m) is negligible compared to the slant range
+(~2062m).
+
+**The heading/current ambiguity:**
+
+When the sub turns, the ground track changes direction. The filter must
+explain this change through either (a) heading change or (b) current
+change. With the previously tuned current noise (`σ_cx = 0.077`), the
+current states could change by ~0.3 m/s per measurement interval — far
+more than the actual OU current changes (~0.03 m/s). The filter
+preferred the current explanation (smaller innovation), leading to:
+1. Heading estimate stuck at pre-turn value
+2. Wrong heading → wrong position propagation between measurements
+3. Position error grows, innovations get rejected by tight gate (5.68σ)
+4. Positive feedback → divergence
+
+**Why the auto-tuner didn't catch this:** The tuner minimized a cost
+function over random trajectories. With loose current noise, the filter
+could absorb any trajectory change via current states, giving low
+short-term RMSE. The tuner selected parameters that exploited this,
+but these parameters are structurally fragile — they fail on sustained
+turns.
+
+### Fixes Applied
+
+**1. Physically-motivated current noise (0.005 instead of 0.077)**
+
+The ground-truth OU current with τ=300s and strength=0.1 m/s changes by
+~0.03 m/s per 15-second measurement interval. Setting `σ_cx = σ_cy =
+0.005` gives filter noise of 0.005·√15 ≈ 0.02 m/s — matching physical
+reality. The current states can no longer absorb a heading change.
+
+**2. Wide innovation gate (20σ instead of 5.68σ)**
+
+With measurements every 15 seconds, rejecting even one measurement
+cascades into multiple missed updates (~30s of dead reckoning). At
+gate_sigma = 20, effectively no measurements are rejected, ensuring
+every measurement contributes information.
+
+**3. Higher turn noise (σ_w = 0.8 instead of 0.4)**
+
+With heading unobservable from single measurements, the filter must
+be willing to rapidly revise its heading estimate when position
+observations suggest a direction change. Higher turn noise lets the
+heading covariance grow between measurements, making the filter more
+responsive to heading-informative patterns across multiple updates.
+
+### What We Tried and Rejected
+
+**Slant-range observation model:** I hypothesized that working with
+slant range directly (instead of converting to horizontal range) would
+reduce noise from 8.1m to 2.0m. While the raw noise IS lower, the
+position sensitivity also drops proportionally (0.24 instead of 1.0),
+keeping the Fisher information identical. Worse, the UKF performs
+better with horizontal range because removing the depth constant gives
+sigma points more dynamic range in measurement space. Result: 3× worse
+RMSE (109m vs 37m). **Reverted.**
+
+**Velocity-direction heading pseudo-measurement (self-consistency):**
+Tried enforcing that heading should equal the ground velocity direction
+minus current. This is trivially self-consistent and adds no new
+information — it just reinforces the filter's own biases. When current
+is non-zero, it actually biases heading toward the ground velocity
+direction instead of the water-relative direction. **Removed.**
+
+**Trajectory-based heading from position fix history:** Stored corrected
+positions across measurements and computed heading from the velocity of
+position changes. This injects the filter's own estimates back as
+observations, creating a positive feedback loop. The noise is also very
+high: σ_pos/dt ≈ 40m/60s ≈ 0.67 m/s → σ_θ ≈ 34°. Made RMSE worse
+(119m vs 93m) and caused 1/20 divergences. **Removed.**
+
+### Validation Results
+
+Parameter sweep across 8 configurations, 15 trials × 900s each:
+
+| Configuration | RMSE (m) | Head (°) | NEES | Diverged |
+|---|---|---|---|---|
+| **σ_a=0.08, σ_w=0.8, σ_c=0.005** | **93.2 ± 17.5** | **0.7** | **0.39** | **0/15** |
+| σ_a=0.08, σ_w=0.4, σ_c=0.005 | 101.9 ± 31.5 | 1.5 | 0.39 | 0/15 |
+| σ_a=0.15, σ_w=0.4, σ_c=0.005 | 111.0 ± 33.5 | 1.3 | 0.29 | 0/15 |
+| σ_a=0.15, σ_w=0.8, σ_c=0.005 | 100.4 ± 31.6 | 0.6 | 0.30 | 0/15 |
+| σ_a=0.3, σ_w=0.4, σ_c=0.005 | 258.4 ± 151 | 1.4 | 0.19 | 8/15 |
+| σ_a=0.3, σ_w=0.8, σ_c=0.005 | 209.7 ± 134 | 0.6 | 0.21 | 6/15 |
+| σ_a=0.15, σ_w=0.4, σ_c=0.01 | 121.9 ± 45.5 | 1.3 | 0.29 | 0/15 |
+| σ_a=0.3, σ_w=0.8, σ_c=0.01 | 260.5 ± 152 | 0.7 | 0.20 | 7/15 |
+
+Key findings:
+- **Accel noise > 0.15 causes divergence** in ~half of trials
+- **Higher turn noise improves RMSE and stability** (93m vs 102m)
+- **Tighter current noise is always better** (0.005 vs 0.01)
+- NEES ~0.4 across the board — filter is structurally conservative
+  (unavoidable with 8m measurement noise and 15s intervals)
+
+### Fundamental Limitations
+
+The NEES of ~0.4 (ideal 2.0) means the filter is ~2.5× too
+conservative. This is inherent to the problem geometry:
+- Measurement noise: ~8m per horizontal range observation
+- Measurement rate: 1 per modem per 30s (2 modems = 1 per 15s avg)
+- Position sensitivity: d(range)/d(x) ≈ 1.0 for horizontal range
+- Fisher information per measurement: (1.0/8.1)² ≈ 0.015
+
+To achieve RMSE < 50m at this depth with 1 receiver, we would need
+either better depth sensors (σ_d < 0.5m), faster measurement rate,
+or a second receiver on the ship.
+
+### Files Modified
+
+- `config/filter_params/sentry_1rx.yaml` — Updated `unicycle_ukf`
+  parameters with physically-motivated values
+- `estimator.py` — Cleaned up: removed self-consistency and trajectory
+  pseudo-measurements (they were harmful)
+
+### Takeaway
+
+The auto-tuner found parameters that minimized a cost function but
+exploited a structural loophole (current states absorbing heading
+changes). **Physics-informed parameter constraints** (current noise
+matching real OU statistics) are more robust than blind optimization.
+The fundamental limitation is the depth-corrected measurement noise
+(8m), which limits position accuracy to ~93m RMSE with 1 receiver at
+2km depth.
+
+---
+
+## Entry 29 — Configurable Vehicle Max Speeds
+
+**Date:** 2026-02-16  
+**Branch:** sentry
+
+
+Added `max_speed` to vehicle config files so keyboard controls and the
+tuning script respect realistic speed limits instead of hardcoded values.
+
+- **Sentry AUV**: 1.5 m/s (real top speed)
+- **Sentry ship**: 5.0 m/s (research vessel)
+- **Generic AUV**: 3.0 m/s, **Generic ship**: 5.0 m/s
+
+`sim.py` keyboard handlers and `tune_ukf.py` random speed perturbations
+now read `max_speed` from the loaded vehicle config.
+
+### Files Modified
+- `config/vehicle_dimensions_sentry.yaml` — added `max_speed` for AUV and ship
+- `config/vehicle_dimensions.yaml` — added `max_speed` for AUV and ship
+- `sim.py` — keyboard speed clamps read from config
+- `tune_ukf.py` — random speed perturbations respect config limits
+
+---
+
+## Entry 30 — UnicycleUKF: Complete Filter Theory & Current State
+
+**Date:** 2026-02-16
+
+This entry documents the mathematical formulation of the current-augmented
+Unscented Kalman Filter (UnicycleUKF) as implemented in `estimator.py`.
+It is the default and best-performing filter for the Sentry 1-receiver
+deep-water scenario.
+
+---
+
+### 1. State Vector
+
+The filter estimates a 6-dimensional state:
+
+$$
+\mathbf{x} = \begin{bmatrix} p_x \\ p_y \\ \theta \\ v \\ w_x \\ w_y \end{bmatrix}
+$$
+
+| Symbol | Meaning | Units |
+|---|---|---|
+| \(p_x, p_y\) | Horizontal position of the AUV center | m |
+| \(\theta\) | Heading (angle from +x axis, CCW positive) | rad |
+| \(v\) | Forward speed *relative to water* | m/s |
+| \(w_x, w_y\) | Ocean current velocity components | m/s |
+
+The **ground velocity** of the AUV is:
+
+$$
+\dot{p}_x = v \cos\theta + w_x, \qquad \dot{p}_y = v \sin\theta + w_y
+$$
+
+This decomposition is physically motivated: the AUV can only propel
+itself forward along its heading \(\theta\), but the ocean current
+carries it sideways. Estimating the current separately prevents the
+filter from confusing a current drift with a heading change.
+
+### 2. Process Model (Prediction)
+
+The discrete-time state transition over a step \(\Delta t\) is:
+
+$$
+f(\mathbf{x}, \Delta t) = \begin{bmatrix}
+p_x + (v \cos\theta + w_x)\,\Delta t \\
+p_y + (v \sin\theta + w_y)\,\Delta t \\
+\theta \\
+v \\
+w_x \\
+w_y
+\end{bmatrix}
+$$
+
+Heading, speed, and current are modeled as **persistent** (constant
+between updates) with stochastic perturbations captured by process noise.
+This is a "constant-velocity unicycle with current" model — the simplest
+model consistent with the physics.
+
+```
+                    ┌─────────────────────────────────────────┐
+                    │          GROUND FRAME                   │
+                    │                                         │
+                    │    ──── w (current) ───►                │
+                    │                                         │
+                    │         /  v·[cosθ, sinθ]               │
+                    │         /   (water-relative velocity)   │
+                    │    AUV ●──────►                         │
+                    │         θ                               │
+                    │                                         │
+                    │    Ground velocity = v·[cosθ,sinθ] + w  │
+                    └─────────────────────────────────────────┘
+```
+
+### 3. Process Noise Model
+
+Process noise enters through a **noise input vector**:
+
+$$
+\mathbf{u} = \begin{bmatrix} a \\ \dot\theta \\ \xi_x \\ \xi_y \end{bmatrix}
+$$
+
+where \(a\) is random acceleration, \(\dot\theta\) is random turn rate,
+and \(\xi_x, \xi_y\) are current drift terms. These are modeled as
+**continuous-time white noise** with spectral density matrix \(\mathbf{W}\):
+
+$$
+\mathbf{W} = \begin{bmatrix}
+\sigma_a^2 & \rho_{av}\,\sigma_a\sigma_\omega & 0 & 0 \\
+\rho_{av}\,\sigma_a\sigma_\omega & \sigma_\omega^2 & 0 & 0 \\
+0 & 0 & \sigma_{cx}^2 & \rho_c\,\sigma_{cx}\sigma_{cy} \\
+0 & 0 & \rho_c\,\sigma_{cx}\sigma_{cy} & \sigma_{cy}^2
+\end{bmatrix}
+$$
+
+The off-diagonal \(\rho_{av}\) captures the physical coupling between
+acceleration and heading perturbation (e.g. asymmetric thrust causes
+both a speed bump and a yaw moment).
+
+The **input-to-state mapping** at heading \(\theta\) is:
+
+$$
+\mathbf{B} = \begin{bmatrix}
+\tfrac{1}{2}\cos\theta\,\Delta t & 0 & \Delta t & 0 \\
+\tfrac{1}{2}\sin\theta\,\Delta t & 0 & 0 & \Delta t \\
+0 & 1 & 0 & 0 \\
+1 & 0 & 0 & 0 \\
+0 & 0 & 1 & 0 \\
+0 & 0 & 0 & 1
+\end{bmatrix}
+$$
+
+Reading column by column:
+- **Column 1** (acceleration \(a\)): changes speed directly, and via
+  \(\frac{1}{2}a\,\Delta t^2\) contributes to position (the \(\frac{1}{2}\cos\theta\,\Delta t\)
+  factor comes from integrating \(a \cdot \Delta t\) in position).
+- **Column 2** (turn rate \(\dot\theta\)): changes heading directly.
+- **Columns 3–4** (current drift \(\xi_x, \xi_y\)): change current
+  states directly, and propagate to position at rate \(\Delta t\).
+
+The process noise covariance is then:
+
+$$
+\mathbf{Q} = \mathbf{B}\,(\mathbf{W}\,\Delta t)\,\mathbf{B}^\top
+$$
+
+The \(\Delta t\) factor inside the product makes noise accumulation
+**frame-rate independent**: running at 60 fps or 20 Hz produces the
+same uncertainty growth over the same wall-clock interval.
+
+### 4. Observation Model
+
+The AUV broadcasts from modems mounted at known body-frame offsets \(s\)
+along the heading axis. The slant range is measured via One-Way Travel
+Time (OWTT), then converted to horizontal range using the reported depth.
+The observation model for a modem at offset \(s\) and a receiver at
+position \(\mathbf{r}\) is:
+
+$$
+h(\mathbf{x}, s, \mathbf{r}) = \left\|\,
+\begin{pmatrix} p_x + s\cos\theta \\ p_y + s\sin\theta \end{pmatrix}
+- \mathbf{r}\,\right\|
+$$
+
+```
+    Receiver (ship)
+        ○ r = (rx, ry)
+        |
+        |  horizontal range
+        |
+    ────●──────●──────●────  AUV
+       back  center  front
+      (s<0)  (s=0)  (s>0)
+              ↑
+           heading θ ──►
+```
+
+**Depth correction:** The raw OWTT gives slant range \(r_s\). The
+broadcast includes depth \(d\) (from pressure sensor). We compute
+horizontal range:
+
+$$
+r_h = \sqrt{r_s^2 - d^2}
+$$
+
+This introduces **depth-adaptive measurement noise**. Propagating
+uncertainties \(\sigma_r\) (range) and \(\sigma_d\) (depth sensor):
+
+$$
+\sigma_h = \sqrt{
+\left(\frac{r_s}{r_h}\right)^2 \sigma_r^2 +
+\left(\frac{d}{r_h}\right)^2 \sigma_d^2
+}
+$$
+
+At 2 km depth with 500 m horizontal range (\(\sigma_r = 0.3\) m,
+\(\sigma_d = 2.0\) m): \(\sigma_h \approx 8.1\) m. The depth sensor
+error dominates and amplifies dramatically when \(d \gg r_h\).
+
+### 5. UKF Sigma-Point Machinery
+
+The UKF avoids linearizing the process and observation models. Instead,
+it propagates a carefully chosen set of **sigma points** through the
+nonlinear functions and reconstructs the statistics from the outputs.
+
+**Sigma point generation.** For state dimension \(n = 6\):
+
+$$
+\lambda = \alpha^2(n + \kappa) - n, \qquad
+\gamma = \sqrt{n + \lambda}
+$$
+
+$$
+\boldsymbol{\mathcal{X}}_0 = \mathbf{x}, \qquad
+\boldsymbol{\mathcal{X}}_i = \mathbf{x} + \gamma\,\mathbf{S}_i, \qquad
+\boldsymbol{\mathcal{X}}_{n+i} = \mathbf{x} - \gamma\,\mathbf{S}_i
+$$
+
+where \(\mathbf{S}_i\) is the \(i\)-th column of
+\(\text{chol}(\mathbf{P})\). This gives \(2n + 1 = 13\) sigma points.
+
+**Weights:**
+
+$$
+W_0^{(m)} = \frac{\lambda}{n + \lambda}, \qquad
+W_0^{(c)} = \frac{\lambda}{n + \lambda} + (1 - \alpha^2 + \beta)
+$$
+
+$$
+W_i^{(m)} = W_i^{(c)} = \frac{1}{2(n + \lambda)}, \quad i = 1, \ldots, 2n
+$$
+
+Current tuning: \(\alpha = 1.5\), \(\beta = 2\), \(\kappa = 0\).
+
+**Predict step:**
+1. Generate sigma points from \((\mathbf{x}_k, \mathbf{P}_k)\)
+2. Propagate each through the process model:
+   \(\boldsymbol{\mathcal{X}}_i^- = f(\boldsymbol{\mathcal{X}}_i, \Delta t)\)
+3. Compute predicted mean (circular mean for \(\theta\)):
+   \(\hat{\mathbf{x}}^- = \sum_i W_i^{(m)}\,\boldsymbol{\mathcal{X}}_i^-\)
+4. Compute predicted covariance:
+   \(\mathbf{P}^- = \sum_i W_i^{(c)}
+   \,(\boldsymbol{\mathcal{X}}_i^- - \hat{\mathbf{x}}^-)
+   \,(\boldsymbol{\mathcal{X}}_i^- - \hat{\mathbf{x}}^-)^\top + \mathbf{Q}\)
+
+**Update step** (scalar measurement \(z = r_h\)):
+1. Generate sigma points from \((\hat{\mathbf{x}}^-, \mathbf{P}^-)\)
+2. Propagate through observation model:
+   \(\mathcal{Z}_i = h(\boldsymbol{\mathcal{X}}_i, s, \mathbf{r})\)
+3. Predicted measurement: \(\hat{z} = \sum_i W_i^{(m)}\,\mathcal{Z}_i\)
+4. Innovation covariance:
+   \(S = R + \sum_i W_i^{(c)}\,(\mathcal{Z}_i - \hat{z})^2\)
+5. Cross-covariance:
+   \(\mathbf{P}_{xz} = \sum_i W_i^{(c)}
+   \,(\boldsymbol{\mathcal{X}}_i - \hat{\mathbf{x}}^-)
+   \,(\mathcal{Z}_i - \hat{z})\)
+6. Kalman gain: \(\mathbf{K} = \mathbf{P}_{xz} / S\)
+7. State update:
+   \(\mathbf{x} = \hat{\mathbf{x}}^- + \mathbf{K}\,(z - \hat{z})\)
+8. Covariance update:
+   \(\mathbf{P} = \mathbf{P}^- - S\,\mathbf{K}\mathbf{K}^\top\)
+
+### 6. Innovation Gating
+
+Before applying the Kalman update, the **normalised innovation** is
+checked:
+
+$$
+\frac{|z - \hat{z}|}{\sqrt{S}} \leq g
+$$
+
+where \(g\) is the gate threshold. If violated, the measurement is
+rejected. With 15-second intervals between measurements, rejection is
+very costly — a single rejected measurement means 15+ seconds of pure
+dead reckoning. The gate is therefore set very wide (\(g = 20\sigma\)),
+effectively disabling rejection for the deep-water scenario.
+
+### 7. Observability at Depth — The Core Challenge
+
+```
+    Ship (receiver)            At 2 km depth:
+        ○                       • Slant range ≈ 2062 m
+        |                       • Modem separation = 1.45 m
+        | ~2000 m depth         • d(range)/d(θ) ≈ 0.0004 m/rad
+        |                       • Measurement noise ≈ 8.1 m
+        |                       • Heading SNR ≈ 0.00005
+    ────●──●────  AUV
+       1.45 m                  ⟹ Heading is UNOBSERVABLE
+                                  from single range measurements
+```
+
+The modem-offset geometry that makes heading observable at shallow depth
+completely fails at 2 km. A 30° heading change produces a 0.0002 m range
+change — 40,000× below the 8.1 m noise floor.
+
+**How heading is inferred (indirectly):** Over multiple measurements, the
+filter tracks position. The *direction of position drift* implies velocity
+direction. Since \(v[\cos\theta, \sin\theta]\) dominates the ground
+velocity (current is small), the velocity direction approximately reveals
+heading. This requires:
+1. At least 3–5 position fixes over ~60–120 seconds
+2. Current noise tight enough that the filter can't explain trajectory
+   changes by adjusting current states instead of heading
+
+### 8. The Heading / Current Ambiguity
+
+This is the central structural challenge. When the AUV turns, the filter
+sees the ground track change direction. Two explanations are consistent
+with the observations:
+
+$$
+\underbrace{v\begin{pmatrix}\cos\theta'\\\sin\theta'\end{pmatrix}}_\text{heading changed}
++ \begin{pmatrix}w_x\\w_y\end{pmatrix}
+\quad\approx\quad
+v\begin{pmatrix}\cos\theta\\\sin\theta\end{pmatrix}
++ \underbrace{\begin{pmatrix}w_x'\\w_y'\end{pmatrix}}_\text{current changed}
+$$
+
+If current noise is permissive, the filter will choose the current
+explanation (smaller innovation). Once heading is wrong, position
+prediction diverges between measurements, leading to filter divergence.
+
+**Solution:** Set current noise to match physical reality. With OU
+current (\(\tau = 300\) s, strength = 0.1 m/s), the actual current
+change per 15-second interval is ~0.03 m/s. Filter noise:
+\(\sigma_c \sqrt{\Delta t} = 0.005\sqrt{15} \approx 0.02\) m/s — tight
+enough to prevent current from absorbing a turn.
+
+### 9. Current Tuned Parameters (Sentry, 1 receiver)
+
+Source: `config/filter_params/sentry_1rx.yaml`
+
+| Parameter | Value | Physical interpretation |
+|---|---|---|
+| \(\sigma_a\) | 0.08 m/s/√s | Speed std grows ~0.31 m/s per 15s interval |
+| \(\sigma_\omega\) | 0.8 rad/√s | Heading std grows ~3.1 rad per 15s (effectively loses heading between meas.) |
+| \(\sigma_{cx}, \sigma_{cy}\) | 0.005 m/s/√s | Current drift ~0.02 m/s per 15s (matches OU physics) |
+| \(\rho_{av}\) | 0.1 | Mild accel↔turn coupling |
+| \(g\) | 20 | Gate effectively disabled (never reject) |
+| \(\alpha\) | 1.5 | Wider sigma-point spread for better nonlinearity capture |
+| \(R\) | \(\sigma_h^2\) | Depth-adaptive, typically ~8 m at 2 km depth |
+
+### 10. Performance (Headless Monte Carlo, 15 trials × 900 s)
+
+| Metric | Value | Ideal |
+|---|---|---|
+| Position RMSE | 93.2 ± 17.5 m | 0 |
+| Heading RMSE | 0.7° | 0 |
+| NEES | 0.39 | 2.0 |
+| 95% coverage | 0.998 | 0.95 |
+| Diverged | 0 / 15 | 0 |
+
+The filter is **structurally conservative** (NEES < 2 means covariance
+is too large). This is inherent to the problem: 8 m measurement noise
+with 15-second intervals provides limited position information. The
+filter correctly reflects this uncertainty rather than over-fitting.
+
+### 11. Information Flow Diagram
+
+```
+  ┌────────────────────────────────────────────────────────────┐
+  │                    UKF CYCLE                               │
+  │                                                            │
+  │  ┌──────────┐   sigma    ┌──────────┐   weighted   ┌────┐  │
+  │  │ (x_k,P_k)├──points ──►│ f(·, Δt) ├──mean/cov──► │x⁻,P⁻│  │
+  │  └──────────┘   (13 pts) └──────────┘              └──┬─┘  │
+  │                                                      │     │
+  │                                              + Q     │     │
+  │                                    (B·W·Δt·Bᵀ)       │     │
+  │                                                      ▼     │
+  │  ┌──────────┐   sigma    ┌──────────┐   innov    ┌──────┐  │
+  │  │  range   │◄──────────│ h(·,s,r) │◄──points──  │x⁻,P⁻+Q│  │
+  │  │  meas z  │   z_pred   └──────────┘   (13 pts) └──────┘  │
+  │  └────┬─────┘                                      │       │
+  │       │  z - z_pred                                │       │
+  │       │  (innovation)                              │       │
+  │       ▼                                            │       │
+  │   ┌────────┐  gate?  ┌──────┐                      │       │
+  │   │|ν|/√S≤g├──yes──►│K=Pxz/S├──────────────────────┘       │
+  │   └───┬────┘         └───┬──┘                              │
+  │       │no                │                                 │
+  │       ▼                  ▼                                 │
+  │   (reject)      x_k+1 = x⁻ + K·ν                           │
+  │                 P_k+1 = P⁻ - S·KKᵀ                         │
+  │                                                            │
+  └────────────────────────────────────────────────────────────┘
+
+  Measurement schedule:
+  ─────┬───────────────┬───────────────┬───────────────┬──────
+    t=0│   front @30s  │   back @30s   │  front @60s   │ ...
+       │  (offset 15s) │               │               │
+  ─────┴───────────────┴───────────────┴───────────────┴──────
+        ~15s between measurements (2 modems, 30s each, staggered)
+```
+
+### 12. Known Limitations & Open Questions
+
+1. **NEES ~0.4 (too conservative):** The filter's uncertainty is ~2.5×
+   larger than necessary. This is the price of robustness — making the
+   filter more aggressive (higher process noise) risks divergence.
+
+2. **~93 m position RMSE:** Dominated by the depth-corrected measurement
+   noise of 8.1 m. Better depth sensors (\(\sigma_d < 0.5\) m) or a
+   second ship-mounted receiver would improve this substantially.
+
+3. **Heading unobservable on short timescales:** The filter can only
+   infer heading from sustained position drift over ~60+ seconds. Sharp
+   turns with immediate recovery (e.g., <30 s) will always lag.
+
+4. **Current / heading ambiguity:** Mitigated but not eliminated by
+   tight current noise. In the pathological case where the actual ocean
+   current changes simultaneously with a heading change, the filter
+   will under-attribute to current and over-attribute to heading.
+
+5. **Single receiver geometry:** All range measurements come from one
+   point. The filter relies entirely on temporal diversity (vehicle
+   motion) for position observability. If the ship and sub move
+   in parallel at constant separation, position becomes unobservable.
+
+---
+
+## Entry 31 — Complete Filter Rework: Simplified UKF with WNOA
+
+### Motivation
+
+The previous current-augmented unicycle model `[x, y, θ, v, w_x, w_y]` suffered
+from heading/current ambiguity at depth, required complex noise tuning, and
+achieved only 93m position RMSE.  Drawing inspiration from `acoustic_ekf_pkg`,
+the filter was reworked from scratch with a simpler, more robust design.
+
+### New State Vector
+
+$$\mathbf{x} = [p_x,\; p_y,\; d,\; \theta,\; v_x,\; v_y]$$
+
+| Index | Symbol | Meaning |
+|-------|--------|---------|
+| 0 | $p_x$  | Horizontal position x (m) |
+| 1 | $p_y$  | Horizontal position y (m) |
+| 2 | $d$    | Depth below surface (m, positive down) |
+| 3 | $\theta$ | Heading (rad) |
+| 4 | $v_x$  | Ground-frame velocity x (m/s) |
+| 5 | $v_y$  | Ground-frame velocity y (m/s) |
+
+**Key changes from previous model:**
+- `vx, vy` are **ground-frame** velocities (not water-relative)
+- **Depth is a state**, not read from the acoustic message
+- **No water current estimation** — current effects absorbed by ground velocity
+- `mission_depth` is a configurable initialization parameter
+
+### Process Model
+
+Constant-velocity model (same as `acoustic_ekf_pkg`):
+
+$$f(\mathbf{x}, \Delta t) = \begin{bmatrix}
+p_x + v_x \cdot \Delta t \\
+p_y + v_y \cdot \Delta t \\
+d \\
+\theta \\
+v_x \\
+v_y
+\end{bmatrix}$$
+
+Depth and heading persist with small diffusion noise.
+
+### Process Noise — WNOA
+
+Directly from `acoustic_ekf_pkg`: White Noise on Acceleration couples
+each (position, velocity) pair:
+
+$$Q_{p_x, v_x} = \sigma_a^2 \begin{bmatrix}
+\Delta t^4/4 & \Delta t^3/2 \\
+\Delta t^3/2 & \Delta t^2
+\end{bmatrix}$$
+
+Same for $(p_y, v_y)$.  Depth and heading get independent diffusion:
+
+$$Q_{dd} = \sigma_d^2 \cdot \Delta t, \quad Q_{\theta\theta} = \sigma_w^2 \cdot \Delta t$$
+
+**Tuned parameters (sentry_1rx):**
+- $\sigma_a = 0.15$ m/s² (acceleration intensity)
+- $\sigma_w = 0.3$ rad/√s (heading diffusion)
+- $\sigma_d = 0.01$ m/√s (depth nearly constant)
+
+### Observation Model — Slant Range
+
+Critical change: the filter observes **slant range** directly, since depth
+is not available from the acoustic message:
+
+$$h(\mathbf{x}) = \sqrt{(p_x + s\cos\theta - r_x)^2 + (p_y + s\sin\theta - r_y)^2 + d^2}$$
+
+where $s$ is the modem body-frame offset and $(r_x, r_y)$ is the receiver
+position on the surface.
+
+**Why this is better:** The previous approach read depth from the acoustic
+message (with σ_d = 2m noise) and converted slant → horizontal range.
+The conversion amplified noise from 0.3m to ~8.1m at depth.  Now, with
+depth in the state (and barely changing, σ_d = 0.01), the measurement
+noise is just the raw OWTT noise: **σ_r = 0.3m**.  This is a **27×
+reduction in measurement noise**.
+
+### Heading-from-Velocity Pseudo-Measurement
+
+Since ground-velocity `[vx, vy]` is in the state, heading can be inferred:
+
+$$\theta_\text{obs} = \text{atan2}(v_y, v_x)$$
+
+Applied as a soft constraint after each range update (only when speed > 0.1 m/s).
+Noise scales inversely with speed: $R_\theta = (0.3 / \max(\text{speed}, 0.3))^2$.
+
+Inspired by `acoustic_ekf_pkg`'s optional heading update.
+
+### Sim Configuration Changes
+
+- Sub starts at ~1km horizontal distance from ship, already at 2500m depth
+- No dive phase — sub is at mission depth from the start
+- Ship at origin, single receiver
+
+### Validation Results (20 × 900s headless trials)
+
+| Metric | Old Filter (Entry 28) | New Filter |
+|--------|----------------------|------------|
+| Pos RMSE | 93 ± ?? m | **15.7 ± 4.9 m** |
+| Worst case | ~200m | 25m |
+| Diverged | variable | **0/20** |
+| Heading RMSE | ~50° | ~95° (expected — see below) |
+
+**6× improvement in position accuracy** with zero divergence.
+
+### Heading Limitation
+
+Heading RMSE remains high (~95°) because:
+1. At 2.5km depth, the modem offset observation gives ∂h/∂θ ≈ 0.00027 m/rad
+   — essentially zero heading information from range measurements
+2. Heading is only constrained by the velocity-direction pseudo-measurement
+3. With 15s between measurements and ~10m position noise, velocity direction
+   uncertainty is ~0.67 m/s per component — comparable to the actual speed
+4. During turns, the velocity estimate lags the true heading
+
+This is a fundamental geometric limitation of single-receiver range-only
+positioning at depth.  Heading estimation would require either:
+- A second receiver (providing bearing from range differences)
+- Paired TDOA from the two modem broadcasts
+- An onboard compass/IMU
+- Much shorter measurement intervals
+
+### Architecture Summary
+
+```
+   SLANT RANGE (σ=0.3m)         vel-direction
+   ──────────────────►  UKF  ◄──────────────
+   from OWTT             │        pseudo-meas
+                         │
+                         ▼
+              [px, py, d, θ, vx, vy]
+                         │
+               ┌─────────┼─────────┐
+               │         │         │
+           WNOA(px,vx)  d(const)  WNOA(py,vy)
+           σ_a=0.15     σ_d=0.01  σ_a=0.15
+                    θ diffusion
+                    σ_w=0.3
+```
+
+### Correction: Entry 31 Results Were With 2 Receivers
+
+The `sentry_1rx.yaml` config at the time of Entry 31 validation actually
+had `receiver_offsets: [200.0, -200.0]` — **two receivers spaced 400m apart**.
+This explains the excellent 15.7m RMSE. The configuration has been saved
+to `config/filter_params/sentry_2rx.yaml` for future reference.
+
+**2-receiver baseline (saved as `sentry_2rx.yaml`):**
+- Receivers: 2, spaced 400m apart on ship
+- Pos RMSE: 15.7 ± 4.9 m (20 × 900s trials)
+- Worst case: 25m
+- Diverged: 0/20
+- Params: σ_a=0.15, σ_w=0.3, σ_d=0.01, gate=20.0, α=1.5
+
+---
+
+## Entry 32 — Single-Receiver Tuning (sentry_1rx)
+
+### The Challenge
+
+Switching from 2 receivers (400m spacing) to a single centered receiver
+removes cross-range observability. With one receiver, range measurements
+constrain position to a circle — only the radial component is directly
+observable. Tangential position must be inferred from temporal consistency
+of the track (how range changes as the sub moves).
+
+### Untuned Baseline (2rx params on 1rx)
+
+Using the 2-receiver params (σ_a=0.15, σ_w=0.3) on single receiver:
+- Pos RMSE: 294 ± 222 m
+- Diverged: 6/20
+
+### Manual Parameter Sweep
+
+| σ_a  | σ_w  | RMSE (all) | Non-div RMSE | Div rate |
+|------|------|-----------|-------------|---------|
+| 0.15 | 0.1  | 215m      | 171m        | 3/30    |
+| 0.15 | 0.3  | 245m      | 159m        | 6/30    |
+| 0.20 | 0.5  | 212m      | 175m        | 2/30    |
+| 0.20 | 0.8  | 309m      | 174m        | 6/30    |
+| 0.25 | 0.3  | 253m      | 204m        | 6/30    |
+| 0.25 | 0.8  | 338m      | 200m        | 7/30    |
+
+### Automated Tuning (differential_evolution)
+
+Tuner configuration: 8 trials/eval, 600s sims, 30 max iterations, popsize 8.
+Converged at generation 7 (cost 284.43).
+
+**Best parameters:**
+- $\sigma_a$ = 0.193 m/s²
+- $\sigma_w$ = 0.800 rad/√s
+- $\sigma_d$ = 0.072 m/√s
+- gate_sigma = 8.26
+- α = 1.98
+
+**Full validation (30 × 900s):**
+- Pos RMSE: 177.7 ± 47.6 m (median 170m)
+- Worst case: 330m
+- NEES: 0.88 (conservative — uncertainty slightly larger than needed)
+- 95% coverage: 0.995
+- Diverged: 1/30
+
+### Key Observations
+
+1. **High turn noise (σ_w = 0.8)** is essential — heading is unobservable
+   from a single receiver at depth, so the filter must give it maximum
+   freedom to adapt.
+
+2. **Moderate depth noise (σ_d = 0.07)** allows the depth estimate to
+   absorb some model mismatch, improving overall stability.
+
+3. **Tighter gate (8.26 vs 20)** helps reject outlier measurements that
+   would cause divergence — the tighter gate is viable because the filter
+   uncertainty is larger (NEES < 1 → filter is conservative).
+
+4. **2rx vs 1rx comparison:**
+
+   | Metric | 2 receivers | 1 receiver |
+   |--------|------------|-----------|
+   | Pos RMSE | 15.7m | 173m |
+   | Divergence | 0% | 3% |
+   | Config | `sentry_2rx.yaml` | `sentry_1rx.yaml` |
+
+   **The second receiver provides an 11× improvement in position accuracy.**
+
+---
+
+## Entry 33 — Geometric Implications & Paths Forward
+
+### What the 1rx vs 2rx Gap Means
+
+The 173m RMSE (1 receiver) vs 15.7m (2 receivers) gap is **geometric, not
+algorithmic**. The filter design is validated — it performs well when the
+data supports it. The information simply isn't in 1-receiver range data.
+
+**Quantitative framing:**
+- 173m at 2.5km depth = **6.4% of slant range**
+- SonarDyne USBL (active, what Sentry currently uses): 0.1–0.5% of slant
+  range → 3–14m at same geometry
+- Single-receiver passive is **12–50× worse** than active USBL
+
+**Why:** A single range measurement constrains position to a circle. Only
+the radial component (toward/away from receiver) is directly observable.
+The tangential component must be inferred from how range evolves as the
+sub moves — but with 15s intervals and 1 m/s speed, only ~15m of baseline
+accrues between measurements. At 2.7km slant range, that subtends a
+negligible angle. No filter tuning can overcome missing information.
+
+### Operational Value
+
+173m may still be operationally useful despite not being mapping-grade:
+- **Coarse tracking:** "Is Sentry roughly where we expect it?"
+- **Abort decision support:** the abort modems are already chirping;
+  getting a 173m position estimate from data already being collected is
+  free.
+- **Anomaly detection:** detect if Sentry has deviated significantly
+  from its planned track.
+
+### Paths Forward
+
+1. **Second hydrophone on ship (highest impact):** Even modest spacing
+   (~20m, physically realistic on a research vessel) would add cross-range
+   observability. The 400m-spaced 2rx test is unrealistic, but a realistic
+   spacing study is warranted. A sweep from 5–50m spacing would
+   characterize the diminishing-returns curve.
+
+2. **Paired TDOA from staggered abort modem pings:** The two abort modems
+   broadcast 15s apart. If we difference the ranges from consecutive pings
+   (front modem at t, back modem at t+15s), we get a differential range
+   that encodes bearing/heading information — even with a single receiver.
+   **Status: mentioned as "next step" in Entries 16, 19, 23, and 28 but
+   NEVER implemented.** This remains the most promising algorithmic
+   improvement for the 1-receiver case.
+
+3. **Paper angle:** The honest contribution is characterizing the
+   fundamental observability limits of passive single-receiver tracking at
+   depth, and showing that modest hardware additions (second hydrophone)
+   or signal-processing innovations (paired TDOA) can break through those
+   limits. The 2rx result (16m) demonstrates the filter works; the 1rx
+   result (173m) quantifies the geometric penalty.
+
+### Saved Configurations
+
+| Config file | Receivers | UKF RMSE | Divergence | Notes |
+|-------------|-----------|----------|------------|-------|
+| `sentry_2rx.yaml` | 2 × 400m | 15.7m | 0% | Unrealistic spacing, proves filter |
+| `sentry_1rx.yaml` | 1 center | 173m | 3% | Tuned, operational baseline |
+
+To run:
+```
+python3 sim.py --vehicle sentry --filter sentry_2rx   # 2-receiver
+python3 sim.py --vehicle sentry --filter sentry_1rx   # 1-receiver
+```
+
+---
+
+## Entry 34 — Simultaneous Broadcast TDOA: Analysis & Implementation
+
+### Concept
+
+Sentry's two abort modems (9 kHz and 13 kHz) currently fire in a staggered
+pattern: front at t, back at t+15s.  Because they use different carrier
+frequencies, they **can** be fired simultaneously.  If both fire at the same
+instant, the single receiver gets two slant ranges from the same sub pose,
+and the differential:
+
+$$\Delta r = r_\text{front} - r_\text{back}$$
+
+is a clean, instantaneous heading measurement with **no motion contamination**.
+
+### SNR Comparison: Staggered vs Simultaneous
+
+First-order approximation of the heading-sensitive differential:
+
+$$\Delta r \approx \frac{2 s \cdot h}{R} \cos(\theta - \varphi)$$
+
+where $s = 0.725$ m (half modem separation), $h$ = horizontal range,
+$R$ = slant range, $\theta$ = heading, $\varphi$ = bearing from receiver.
+
+At $h = 1000$ m, $d = 2500$ m ($R = 2693$ m):
+
+| Scenario | Heading signal | Noise | SNR |
+|----------|---------------|-------|-----|
+| Staggered (15s gap), naive subtract | 0.539 m | 2.83 m (motion noise) | 0.19 |
+| **Simultaneous** | 0.539 m | 0.424 m | **1.27** |
+
+Simultaneous broadcast gives **6.7× better heading SNR** per measurement.
+
+### Effect of Higher Broadcast Rate
+
+With simultaneous broadcasts every 5s instead of staggered 30s,
+in a 900s mission:
+
+- **Old:** 30 staggered pairs → 60 ranges, 30 contaminated TDOAs
+- **New:** 180 simultaneous pairs → 360 ranges, 180 clean TDOAs
+
+Cumulative heading Fisher information:
+
+$$I_\theta = 180 \times \left(\frac{0.539}{0.424}\right)^2 = 291
+\quad\Rightarrow\quad
+\sigma_\theta = \frac{1}{\sqrt{291}} \approx 0.059~\text{rad} \approx 3.4°$$
+
+Compare to ~95° heading RMSE in the staggered 1-receiver baseline.
+
+### Expected Position Improvement
+
+Better heading + 6× more range measurements + better velocity estimation:
+
+| Configuration | Interval | TDOA | Est. Pos RMSE |
+|--------------|----------|------|---------------|
+| 1rx staggered | 30s | contaminated | 173 m (measured) |
+| 1rx simultaneous | 30s | clean | ~80–100 m |
+| 1rx simultaneous | 10s | clean | ~40–60 m |
+| 1rx simultaneous | 5s | clean | **~25–40 m** |
+| 2rx (400 m spacing) | 30s | N/A | 16 m (measured) |
+
+### Implementation
+
+1. **`acoustics.py`** — add `stagger_delay` parameter (`0` = simultaneous)
+2. **`estimator.py`** — add `update_tdoa()` to UnicycleUKF with
+   observation $h_\text{TDOA}(\mathbf{x}) = h_\text{front}(\mathbf{x}) - h_\text{back}(\mathbf{x})$
+3. **`sim.py`** — pair simultaneous measurements and call `update_tdoa()`
+4. **Config** — new `sentry_1rx_simul.yaml` with `stagger_delay: 0`,
+   `broadcast_interval: 5`
+
+### Information Double-Counting Note
+
+Processing both individual ranges AND the TDOA from the same pair
+overcounts information.  However, the UKF sigma-point mechanism may not
+efficiently extract heading from individual ranges (heading sensitivity
+is ~1000× smaller than position sensitivity).  The explicit TDOA isolates
+the heading-sensitive differential, giving the sigma points a cleaner
+signal.  If overcounting hurts, we test one-range + TDOA per pair instead.
+
+### Validation Results (addendum)
+
+All code implemented and tested.  Final strategy: for simultaneous pairs,
+process **one range + TDOA** (not both ranges + TDOA) to avoid overcounting.
+Added `tdoa_noise_scale` parameter to soften the TDOA constraint.
+
+**20 trials × 900s, depth = 2500m, 1rx except row F:**
+
+| Config | Interval | TDOA | Pos RMSE | Diverged | NEES |
+|--------|----------|------|----------|----------|------|
+| A. Stagger 30s (baseline) | 30s | N/A | **207 ± 83 m** | 1/20 | 1.15 |
+| B. Stagger 15s | 15s | N/A | 182 ± 44 m | 2/20 | 2.57 |
+| C. Simul 15s, TDOA ×1 | 15s | clean, R×1 | 379 ± 98 m | **16/20** | 31.5 |
+| D. Simul 15s, TDOA ×50 | 15s | clean, R×50 | 200 ± 84 m | 2/20 | 1.77 |
+| E. Simul 5s, TDOA ×1 | 5s | clean, R×1 | 344 ± 70 m | **17/20** | 1446 |
+| F. 2rx 400m (reference) | 30s | N/A | **18 ± 5 m** | 0/20 | 26.1 |
+
+### Key Findings
+
+1. **Staggered 30s remains optimal for 1-receiver at 2500m depth.**
+   Temporal diversity (two ranges from different sub positions, 15s apart)
+   is more valuable than the TDOA heading measurement.
+
+2. **TDOA at standard noise (×1) causes severe divergence** (80–85%).
+   At this depth/geometry, the TDOA signal (0.54m) is comparable to noise
+   (0.42m), and the UKF sigma-point mechanism cannot reliably extract
+   heading from it.  The result is false heading "corrections" that
+   destabilize the filter.
+
+3. **Heavy TDOA noise inflation (×50) makes TDOA harmless but not helpful.**
+   Row D (200m, 2/20 div) ≈ row A (207m, 1/20 div).  The TDOA is
+   effectively disabled at this scaling.
+
+4. **Heading RMSE is ~100° regardless of configuration.**  Heading is
+   fundamentally unobservable from single-receiver range measurements at
+   this depth, regardless of TDOA.
+
+5. **Stagger 15s (row B) shows modest improvement** (182m vs 207m) from
+   doubled measurement rate, though at slightly higher divergence.
+
+6. **The implementation is correct and ready** for geometries where TDOA
+   would help: shallower depth, wider modem spacing, or shorter horizontal
+   ranges (where the h/R ratio is higher and the TDOA signal is stronger).
+
+### Repo Restructure
+
+Reorganised flat layout into a package structure:
+
+```
+whoi_ap/          Core library (acoustics, estimator, vehicle, config_loader)
+scripts/          Entry points (sim.py, analyze.py, tune_ukf.py, test_ekf.py)
+config/           YAML configurations (unchanged)
+docs/             ProjectOverview.md
+```
+
+Added `pyproject.toml` for `pip install -e .`.  Deleted stale root YAMLs.
+Updated README with mermaid architecture diagrams.

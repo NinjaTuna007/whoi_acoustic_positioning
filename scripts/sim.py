@@ -20,11 +20,14 @@ Controls:
   C  : cycle receiver config
   P  : cycle AUV autopilot pattern
   N  : toggle noise               +/- : noise level
-  U  : toggle uncertainty ellipse
+  U  : toggle uncertainty ellipse  [/] : sim speed (1x..64x)
   SPACE : pause                    Q/ESC : quit (shows summary)
 """
 
 import sys
+import os
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), os.pardir))
+
 import argparse
 import numpy as np
 import pygame
@@ -32,10 +35,11 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_agg import FigureCanvasAgg
-from vehicle import Vehicle, Ship, ScriptedTrajectory
-from acoustics import AcousticChannel, Measurement
-from estimator import EKFEstimator, ParticleFilterEstimator, VehicleEstimate
-from config_loader import (load_vehicle_config, load_filter_config,
+from whoi_ap.vehicle import Vehicle, Ship, ScriptedTrajectory
+from whoi_ap.acoustics import AcousticChannel, Measurement
+from whoi_ap.estimator import (EKFEstimator, ParticleFilterEstimator, VehicleEstimate,
+                       UnicycleEKF, UnicycleUKF, UnicyclePF)
+from whoi_ap.config_loader import (load_vehicle_config, load_filter_config,
                            load_ui_config, list_filter_configs,
                            cfg_color, cfg_diag_cov)
 
@@ -220,17 +224,25 @@ def draw_ellipse(surf, cam, est, estimator, est_col):
     if not est.valid or est.covariance is None:
         return
     a, b, angle = estimator.get_uncertainty_ellipse()
-    a_px = min(a * cam.scale, 500)
-    b_px = min(b * cam.scale, 500)
+    a_px = a * cam.scale
+    b_px = b * cam.scale
     if a_px < 2 or b_px < 2:
         return
     cx, cy = cam.w2s(est.x, est.y)
+    max_r = max(a_px, b_px)
+    if (cx + max_r < 0 or cx - max_r > cam.win_w or
+            cy + max_r < 0 or cy - max_r > cam.win_h):
+        return
     pts = []
     ca, sa = np.cos(angle), np.sin(angle)
+    LIM = 30000
     for i in range(48):
         t = 2 * np.pi * i / 48
         ex, ey = a_px * np.cos(t), b_px * np.sin(t)
-        pts.append((cx + int(ex*ca + ey*sa), cy + int(-(ex*sa - ey*ca))))
+        px = cx + ex * ca + ey * sa
+        py = cy - (ex * sa - ey * ca)
+        pts.append((max(-LIM, min(LIM, int(px))),
+                     max(-LIM, min(LIM, int(py)))))
     if len(pts) > 2:
         es = pygame.Surface((cam.win_w, cam.win_h), pygame.SRCALPHA)
         pygame.draw.polygon(es, est_col + (30,), pts)
@@ -242,9 +254,12 @@ def draw_ellipse(surf, cam, est, estimator, est_col):
 # Simulation
 # ============================================================================
 class Simulation:
-    def __init__(self, filter_config_name: str = "2_receivers"):
+    FILTER_MODES = ["EKF", "PF", "UniEKF", "UniUKF", "UniPF"]
+
+    def __init__(self, filter_config_name: str = "2_receivers",
+                 vehicle_config_name: str = None):
         # ---- load configs ----
-        self.vcfg = load_vehicle_config()
+        self.vcfg = load_vehicle_config(vehicle_config_name)
         self.ui = load_ui_config()
         self.filter_config_name = filter_config_name
         self.fcfg = load_filter_config(filter_config_name)
@@ -260,6 +275,8 @@ class Simulation:
         self.zoom_factor = self.ui.get("camera", {}).get("zoom_factor", 1.15)
         self.fps = win.get("fps", 60)
         self.sim_dt = 1.0 / self.fps
+        self.sim_speed = 1  # multiplier: how many update steps per frame
+        self._manual_active = False  # keyboard held → drop to 1x
 
         # ---- pygame init ----
         pygame.init()
@@ -284,23 +301,52 @@ class Simulation:
         shp = self.vcfg.get("ship", {})
         ch = self.fcfg.get("channel", {})
 
-        # Modem config from vehicle_dimensions
+        # Modem config from vehicle_params
         modem_list = auv.get("modems", [
             {"id": "front", "offset": auv.get("length", 1.0) / 2},
             {"id": "back", "offset": -auv.get("length", 1.0) / 2},
         ])
 
-        self.sub = Vehicle(
-            x=auv.get("start_x", 500.0),
-            y=auv.get("start_y", -300.0),
-            theta=auv.get("start_theta", 0.5),
-            speed=auv.get("default_speed", 1.5),
-            length=auv.get("length", 1.0),
-            depth=auv.get("default_depth", 200.0),
-            modems=modem_list,
-        )
-        self.sub_auto = False
-        self.sub_traj = ScriptedTrajectory("figure8")
+        dive_cfg = auv.get("dive", None)
+        start_heading = auv.get("start_theta", 0.5)
+
+        if dive_cfg:
+            dive_heading = dive_cfg.get("heading", start_heading)
+            self.sub = Vehicle(
+                x=auv.get("start_x", 50.0),
+                y=auv.get("start_y", 0.0),
+                theta=dive_heading,
+                speed=dive_cfg.get("horizontal_speed", 1.0),
+                length=auv.get("length", 1.0),
+                depth=0.0,
+                modems=modem_list,
+            )
+            self.dive_phase = True
+            self.dive_target_depth = dive_cfg.get("target_depth", 2000.0)
+            self.dive_rate = dive_cfg.get("dive_rate", 0.5)
+            self.sub.depth_rate = self.dive_rate
+            self.sub_auto = True
+            self.sub_traj = ScriptedTrajectory("straight")
+            self._survey_pattern = auv.get("survey_pattern", "lawnmower")
+        else:
+            self.sub = Vehicle(
+                x=auv.get("start_x", 500.0),
+                y=auv.get("start_y", -300.0),
+                theta=start_heading,
+                speed=auv.get("default_speed", 1.5),
+                length=auv.get("length", 1.0),
+                depth=auv.get("default_depth", 200.0),
+                modems=modem_list,
+            )
+            self.dive_phase = False
+            self.dive_target_depth = 0.0
+            self.dive_rate = 0.0
+            self.sub_auto = False
+            self.sub_traj = ScriptedTrajectory(
+                auv.get("survey_pattern", "figure8"))
+            self._survey_pattern = auv.get("survey_pattern", "figure8")
+
+        self.sub_max_speed = auv.get("max_speed", 1.5)
         self.sub_pat_i = 0
         self.sub_pats = ["figure8", "circle", "straight", "lawnmower"]
 
@@ -313,6 +359,7 @@ class Simulation:
             length=shp.get("length", 30.0),
             receiver_offsets=receiver_offsets,
         )
+        self.ship_max_speed = shp.get("max_speed", 5.0)
         self.ship_auto = True
         self.ship_traj = ScriptedTrajectory("drift")
 
@@ -322,6 +369,7 @@ class Simulation:
             n_receivers=self.ship.n_receivers,
             modem_ids=modem_ids,
             broadcast_interval=ch.get("broadcast_interval", 1.0),
+            stagger_delay=ch.get("stagger_delay", None),
             range_noise_std=ch.get("range_noise_std", 0.3),
             depth_noise_std=ch.get("depth_noise_std", 1.0),
             packet_drop_prob=ch.get("packet_drop_prob", 0.05),
@@ -329,7 +377,7 @@ class Simulation:
             outlier_scale=ch.get("outlier_scale", 50.0),
         )
 
-        self.filter_mode = "PF"
+        self.filter_mode = "UniUKF"
         self._init_filters()
 
         self.cam = Camera(self.win_w, self.win_h, self.ui)
@@ -342,9 +390,29 @@ class Simulation:
         self.running = True
         self.show_ell = True
         self._dragging = False
+        self._display_est = None
 
-        trail_max = self.ui.get("trail", {}).get("max_points", 4000)
-        self.max_trail = trail_max
+        # Ocean current (Ornstein-Uhlenbeck ground truth)
+        # 'strength' = desired stationary std of each current component (m/s).
+        # Diffusion coeff σ_diff = strength · √(2/τ) so that Var = σ_diff²·τ/2 = strength².
+        cur_cfg = self.vcfg.get("current", {})
+        self.current = np.zeros(2)
+        self.current_strength = cur_cfg.get("strength", 0.0)
+        self.current_tau = max(cur_cfg.get("tau", 300.0), 1.0)
+        self._current_sigma = (self.current_strength
+                               * np.sqrt(2.0 / self.current_tau))
+
+        # Ship-velocity current measurement config
+        cur_meas = self.fcfg.get("current_measurement", {})
+        self._current_meas_enabled = cur_meas.get("enabled", False)
+        self._current_meas_interval = cur_meas.get("interval", 10.0)
+        self._current_meas_noise = cur_meas.get("noise_std", 0.05)
+        self._last_current_meas_t = -self._current_meas_interval
+
+        trail_cfg = self.ui.get("trail", {})
+        self.sub_trail_max = trail_cfg.get("sub_max_points", 0)
+        self.est_trail_max = trail_cfg.get("est_max_points", 4000)
+        self.ship_trail_max = trail_cfg.get("ship_max_points", 4000)
         self.sub_trail: list[tuple[float, float]] = []
         self.est_trail: list[tuple[float, float]] = []
         self.ship_trail: list[tuple[float, float]] = []
@@ -393,9 +461,75 @@ class Simulation:
             warmup_meas=pf_cfg.get("warmup_meas", 40),
         )
 
+        # Unicycle estimators (modem-offset observation model)
+        modem_offsets = {m["id"]: m["offset"] for m in self.sub.modems}
+        ig_uni = np.array([self.sub.x, self.sub.y, self.sub.theta,
+                           self.sub.speed])
+
+        uekf_cfg = self.fcfg.get("unicycle_ekf", {})
+        ic_uekf = cfg_diag_cov(uekf_cfg.get(
+            "initial_cov_diag", [4, 4, 0.1, 0.2]))
+        self.uni_ekf = UnicycleEKF(
+            modem_offsets=modem_offsets,
+            initial_state=ig_uni.copy(),
+            initial_cov=ic_uekf,
+            accel_noise=uekf_cfg.get("accel_noise", 0.1),
+            turn_noise=uekf_cfg.get("turn_noise", 0.05),
+            current_noise_x=uekf_cfg.get("current_noise_x", 0.02),
+            current_noise_y=uekf_cfg.get("current_noise_y", 0.02),
+            gate_sigma=uekf_cfg.get("gate_sigma", 4.0),
+        )
+
+        uukf_cfg = self.fcfg.get("unicycle_ukf", uekf_cfg)
+        ic_uukf = cfg_diag_cov(uukf_cfg.get(
+            "initial_cov_diag", [100, 100, 1.0, 0.5, 0.5, 0.5]))
+        mission_depth = uukf_cfg.get("mission_depth", self.sub.depth)
+        vx0 = self.sub.speed * np.cos(self.sub.theta)
+        vy0 = self.sub.speed * np.sin(self.sub.theta)
+        ig_ukf = np.array([self.sub.x, self.sub.y, mission_depth,
+                           self.sub.theta, vx0, vy0])
+        self.uni_ukf = UnicycleUKF(
+            modem_offsets=modem_offsets,
+            initial_state=ig_ukf,
+            initial_cov=ic_uukf,
+            accel_noise=uukf_cfg.get("accel_noise", 0.12),
+            turn_noise=uukf_cfg.get("turn_noise", 0.3),
+            depth_noise=uukf_cfg.get("depth_noise", 0.01),
+            gate_sigma=uukf_cfg.get("gate_sigma", 20.0),
+            alpha=uukf_cfg.get("alpha", 1.5),
+            beta=uukf_cfg.get("beta", 2.0),
+            kappa=uukf_cfg.get("kappa", 0.0),
+            mission_depth=mission_depth,
+            tdoa_noise_scale=uukf_cfg.get("tdoa_noise_scale", 1.0),
+        )
+
+        upf_cfg = self.fcfg.get("unicycle_pf", {})
+        ic_upf = cfg_diag_cov(upf_cfg.get(
+            "initial_cov_diag", [4, 4, 0.1, 0.2]))
+        self.uni_pf = UnicyclePF(
+            modem_offsets=modem_offsets,
+            initial_state=ig_uni.copy(),
+            initial_cov=ic_upf,
+            accel_noise=upf_cfg.get("accel_noise", 0.1),
+            turn_noise=upf_cfg.get("turn_noise", 0.05),
+            current_noise_x=upf_cfg.get("current_noise_x", 0.02),
+            current_noise_y=upf_cfg.get("current_noise_y", 0.02),
+            n_particles=upf_cfg.get("n_particles", 100000),
+            resample_threshold=upf_cfg.get("resample_threshold", 0.3),
+            roughening_std=upf_cfg.get("roughening_std", 0.005),
+            gate_sigma=upf_cfg.get("gate_sigma", 4.0),
+        )
+
     @property
     def active_filter(self):
-        return self.pf if self.filter_mode == "PF" else self.ekf
+        return {"EKF": self.ekf, "PF": self.pf,
+                "UniEKF": self.uni_ekf, "UniUKF": self.uni_ukf,
+                "UniPF": self.uni_pf
+                }[self.filter_mode]
+
+    @property
+    def _all_filters(self):
+        return [self.ekf, self.pf, self.uni_ekf, self.uni_ukf, self.uni_pf]
 
     def _reset(self):
         self._build_scene()
@@ -443,7 +577,11 @@ class Simulation:
                 elif k == pygame.K_BACKSPACE:
                     self._reset()
                 elif k == pygame.K_t:
-                    self.filter_mode = "PF" if self.filter_mode == "EKF" else "EKF"
+                    modes = self.FILTER_MODES
+                    idx = modes.index(self.filter_mode) if self.filter_mode in modes else -1
+                    self.filter_mode = modes[(idx + 1) % len(modes)]
+                    # Bring newly active filter up to current time
+                    self.active_filter.predict(self.t)
                 elif k == pygame.K_c:
                     self._cycle_config()
                 elif k == pygame.K_u:
@@ -457,6 +595,10 @@ class Simulation:
                 elif k == pygame.K_MINUS:
                     self.channel.range_noise_std = max(
                         0.0, self.channel.range_noise_std - 0.1)
+                elif k == pygame.K_RIGHTBRACKET:
+                    self.sim_speed = min(self.sim_speed * 2, 64)
+                elif k == pygame.K_LEFTBRACKET:
+                    self.sim_speed = max(self.sim_speed // 2, 1)
 
             elif ev.type == pygame.MOUSEWHEEL:
                 mx, my = pygame.mouse.get_pos()
@@ -485,10 +627,15 @@ class Simulation:
                      keys[pygame.K_s] or keys[pygame.K_d])
         ship_input = (keys[pygame.K_UP] or keys[pygame.K_DOWN] or
                       keys[pygame.K_LEFT] or keys[pygame.K_RIGHT])
+        depth_input = (keys[pygame.K_e] or keys[pygame.K_x])
         if sub_input:
             self.sub_auto = False
         if ship_input:
             self.ship_auto = False
+
+        # Auto-drop to 1x while any manual key is held for precise control,
+        # then resume the configured speed on release.
+        self._manual_active = sub_input or ship_input or depth_input
 
         if not self.sub_auto:
             omega = 0.0
@@ -498,16 +645,17 @@ class Simulation:
                 omega = -0.8
             self.sub.set_turn_rate(omega)
             if keys[pygame.K_w]:
-                self.sub.speed = min(4.0, self.sub.speed + 0.05)
+                self.sub.speed = min(self.sub_max_speed, self.sub.speed + 0.05)
             elif keys[pygame.K_s]:
                 self.sub.speed = max(0.0, self.sub.speed - 0.05)
 
-        if keys[pygame.K_e]:
-            self.sub.depth_rate = -3.0
-        elif keys[pygame.K_x]:
-            self.sub.depth_rate = 3.0
-        else:
-            self.sub.depth_rate = 0.0
+        if not self.dive_phase:
+            if keys[pygame.K_e]:
+                self.sub.depth_rate = -3.0
+            elif keys[pygame.K_x]:
+                self.sub.depth_rate = 3.0
+            else:
+                self.sub.depth_rate = 0.0
 
         if not self.ship_auto:
             omega = 0.0
@@ -517,7 +665,7 @@ class Simulation:
                 omega = -0.25
             self.ship.set_turn_rate(omega)
             if keys[pygame.K_UP]:
-                self.ship.speed = min(5.0, self.ship.speed + 0.04)
+                self.ship.speed = min(self.ship_max_speed, self.ship.speed + 0.04)
             elif keys[pygame.K_DOWN]:
                 self.ship.speed = max(0.0, self.ship.speed - 0.04)
 
@@ -526,9 +674,27 @@ class Simulation:
         if self.paused:
             return
 
+        # Dive-to-survey transition
+        if self.dive_phase and self.sub.depth >= self.dive_target_depth:
+            self.dive_phase = False
+            self.sub.depth = self.dive_target_depth
+            self.sub.depth_rate = 0.0
+            self.sub_traj = ScriptedTrajectory(self._survey_pattern)
+            self.sub_auto = True
+
         if self.sub_auto:
             self.sub.set_turn_rate(self.sub_traj.get_turn_rate(self.t))
         self.sub.update(self.sim_dt)
+
+        # Evolve ground-truth ocean current (OU process) and apply drift
+        if self.current_strength > 0:
+            dt = self.sim_dt
+            sdt = np.sqrt(dt)
+            self.current += (-self.current / self.current_tau * dt
+                             + self._current_sigma * sdt
+                             * np.random.randn(2))
+            self.sub.x += self.current[0] * dt
+            self.sub.y += self.current[1] * dt
 
         if self.ship_auto:
             self.ship.set_turn_rate(self.ship_traj.get_turn_rate(self.t))
@@ -536,22 +702,42 @@ class Simulation:
 
         self.channel.try_broadcast(
             self.t, self.sub.modem_positions(), depth=self.sub.depth)
-        self.ekf.set_measurement_noise(self.channel.range_noise_std)
-        self.pf.set_measurement_noise(self.channel.range_noise_std)
 
-        for m in self.channel.try_receive(self.t):
-            self.recent.append(m)
-            if len(self.recent) > 20:
-                self.recent.pop(0)
-            est_ekf = self.ekf.update(
-                m.modem_id, m.horizontal_range, m.t_send, m.receiver_pos)
-            est_pf = self.pf.update(
-                m.modem_id, m.horizontal_range, m.t_send, m.receiver_pos)
-            est = est_pf if self.filter_mode == "PF" else est_ekf
+        # Predict active filter to current time every frame.
+        # Inactive filters are predicted inside update() at measurement time.
+        self.active_filter.predict(self.t)
+
+        # Feed ship-velocity current measurement to unicycle filters
+        if (self._current_meas_enabled and self.current_strength > 0
+                and self.t - self._last_current_meas_t
+                >= self._current_meas_interval):
+            noise = self._current_meas_noise
+            z_cur = self.current + np.random.randn(2) * noise
+            R_cur = noise ** 2
+            for f in [self.uni_ekf, self.uni_ukf, self.uni_pf]:
+                f.update_current(z_cur, R_cur)
+            self._last_current_meas_t = self.t
+
+        received = self.channel.try_receive(self.t)
+
+        # Detect simultaneous pairs for TDOA
+        from collections import defaultdict
+        tdoa_groups = defaultdict(dict)
+        for m in received:
+            tdoa_groups[(m.t_send, m.receiver_id)][m.modem_id] = m
+        modem_list = [md["id"] for md in self.sub.modems]
+        paired_set = set()
+        tdoa_pairs = []
+        if len(modem_list) >= 2:
+            mid_a, mid_b = modem_list[0], modem_list[1]
+            for key, group in tdoa_groups.items():
+                if mid_a in group and mid_b in group:
+                    tdoa_pairs.append((group[mid_a], group[mid_b]))
+                    paired_set.add(id(group[mid_a]))
+                    paired_set.add(id(group[mid_b]))
+
+        def _record_est(est):
             if est and est.valid:
-                self.est_trail.append((est.x, est.y))
-                if len(self.est_trail) > self.max_trail:
-                    self.est_trail.pop(0)
                 pe = np.linalg.norm(self.sub.position - est.position)
                 he_raw = (self.sub.theta - est.theta + np.pi) % (2*np.pi) - np.pi
                 he = abs(he_raw)
@@ -562,19 +748,77 @@ class Simulation:
                 self.hist_pe.append((self.t, pe))
                 self.hist_he.append((self.t, np.degrees(he)))
 
+        sigma_r = self.channel.range_noise_std
+
+        for m in received:
+            self.recent.append(m)
+            if len(self.recent) > 20:
+                self.recent.pop(0)
+
+            sigma_d = self.channel.depth_noise_std
+            h = max(m.horizontal_range, 1.0)
+            s = np.sqrt(h**2 + m.send_depth**2)
+            sigma_h = np.sqrt((s/h)**2 * sigma_r**2
+                              + (m.send_depth/h)**2 * sigma_d**2)
+
+            is_paired = id(m) in paired_set
+
+            for mode, f in zip(self.FILTER_MODES, self._all_filters):
+                if mode == "UniUKF":
+                    if is_paired:
+                        continue
+                    f.set_measurement_noise(sigma_r)
+                    est_ukf = f.update(
+                        m.modem_id, m.slant_range_meas, m.t_send,
+                        m.receiver_pos)
+                else:
+                    f.set_measurement_noise(sigma_h)
+                    f.update(
+                        m.modem_id, m.horizontal_range, m.t_send,
+                        m.receiver_pos)
+
+        for ma, mb in tdoa_pairs:
+            for mode, f in zip(self.FILTER_MODES, self._all_filters):
+                if mode != "UniUKF":
+                    continue
+                f.set_measurement_noise(sigma_r)
+                f.update(ma.modem_id, ma.slant_range_meas,
+                         ma.t_send, ma.receiver_pos)
+                est_ukf = f.update_tdoa(
+                    ma.slant_range_meas, mb.slant_range_meas,
+                    modem_list[0], modem_list[1],
+                    ma.t_send, ma.receiver_pos)
+
+        est = None
+        for mode, f in zip(self.FILTER_MODES, self._all_filters):
+            if mode == self.filter_mode:
+                est = f.prev_estimate
+                break
+        _record_est(est)
+
         self.sub_trail.append((self.sub.x, self.sub.y))
         self.ship_trail.append((self.ship.x, self.ship.y))
-        if len(self.sub_trail) > self.max_trail:
+        if self.sub_trail_max > 0 and len(self.sub_trail) > self.sub_trail_max:
             self.sub_trail.pop(0)
-        if len(self.ship_trail) > self.max_trail:
+        if self.ship_trail_max > 0 and len(self.ship_trail) > self.ship_trail_max:
             self.ship_trail.pop(0)
         self.hist_sub_xy.append((self.sub.x, self.sub.y))
         self.hist_ship_xy.append((self.ship.x, self.ship.y))
 
+        # Build display estimate from filter's current predicted state
+        af = self.active_filter
+        est = af.current_estimate(self.t)
+        if est and est.valid:
+            self._display_est = est
+            self.est_trail.append((est.x, est.y))
+            if self.est_trail_max > 0 and len(self.est_trail) > self.est_trail_max:
+                self.est_trail.pop(0)
+        else:
+            self._display_est = None
+
         pts = [self.sub.position, self.ship.position]
-        active_est = self.active_filter.prev_estimate
-        if active_est and active_est.valid:
-            pts.append(active_est.position)
+        if self._display_est:
+            pts.append(self._display_est.position)
         self.cam.auto_update(pts)
 
         self.t += self.sim_dt
@@ -649,7 +893,7 @@ class Simulation:
         self._trail(self.est_trail, est_col)
 
         filt = self.active_filter
-        est = filt.prev_estimate
+        est = self._display_est  # extrapolated to current sim time
         if self.show_ell and est and est.valid:
             draw_ellipse(self.screen, self.cam, est, filt, est_col)
 
@@ -688,7 +932,7 @@ class Simulation:
         ship_col = self.C.get("ship", (180, 190, 210))
 
         filt = self.active_filter
-        est = filt.prev_estimate
+        est = self._display_est  # extrapolated estimate
 
         cam_mode = "AUTO" if self.cam.auto else "MANUAL (R=auto)"
         filt_label = self.filter_mode
@@ -696,20 +940,34 @@ class Simulation:
             neff = self.pf.n_eff
             resp = self.pf.respawn_count
             filt_label = f"PF (N={self.pf.N}, Neff={neff:.0f}, resp={resp})"
+        elif self.filter_mode == "UniPF":
+            neff = self.uni_pf.n_eff
+            filt_label = f"UniPF (N={self.uni_pf.N}, Neff={neff:.0f})"
+        elif self.filter_mode == "UniEKF":
+            filt_label = "UniEKF (modem-offset)"
+        elif self.filter_mode == "UniUKF":
+            filt_label = "UniUKF (modem-offset, unscented)"
 
         n_rx = self.ship.n_receivers
         n_tx = self.sub.n_modems
         cfg_label = f"{self.filter_config_name} ({n_tx}tx/{n_rx}rx)"
 
+        if self.sim_speed > 1 and self._manual_active:
+            spd_tag = f"  Speed: 1x (manual) [{self.sim_speed}x]"
+        elif self.sim_speed > 1:
+            spd_tag = f"  Speed: {self.sim_speed}x"
+        else:
+            spd_tag = ""
         L = [
             "=== SHIP & AUV ===",
-            f"Time: {self.t:.1f}s   Scale: {self.cam.scale:.2f} px/m",
-            f"Camera: {cam_mode}",
+            f"Time: {self.t:.1f}s{spd_tag}   Scale: {self.cam.scale:.2f} px/m",
+            f"Camera: {cam_mode}  ([/]=sim speed)",
             f"Config: {cfg_label}  (C=cycle)",
             f"Filter: {filt_label}  (T=toggle)",
             "",
-            f"--- AUV {'[AUTO]' if self.sub_auto else '[MANUAL: WASD]'} ---",
+            f"--- AUV {'[DIVING]' if self.dive_phase else '[AUTO]' if self.sub_auto else '[MANUAL: WASD]'} ---",
             f"Pos: ({_fmt_dist(self.sub.x)}, {_fmt_dist(self.sub.y)})",
+            f"Depth: {self.sub.depth:.0f}/{self.dive_target_depth:.0f}m   Spd: {self.sub.speed:.1f} m/s" if self.dive_phase else
             f"Depth: {self.sub.depth:.0f}m   Spd: {self.sub.speed:.1f} m/s",
             f"Head: {np.degrees(self.sub.theta):.0f}deg",
         ]
@@ -736,6 +994,17 @@ class Simulation:
             bl_str = f"Baseline: {baseline:.0f}m"
         else:
             bl_str = f"Receivers: {len(offsets)} (single)"
+
+        # Current info (ground truth + estimate)
+        if self.current_strength > 0:
+            c_mag = np.linalg.norm(self.current)
+            c_dir = np.degrees(np.arctan2(self.current[1], self.current[0]))
+            L.append(f"Current: {c_mag:.2f} m/s @ {c_dir:.0f}deg")
+            if hasattr(filt, 'estimated_current'):
+                ec = filt.estimated_current
+                ec_mag = np.linalg.norm(ec)
+                ec_dir = np.degrees(np.arctan2(ec[1], ec[0]))
+                L.append(f"Est Cur: {ec_mag:.2f} m/s @ {ec_dir:.0f}deg")
 
         L += [
             "",
@@ -843,6 +1112,24 @@ class Simulation:
             yy = ly + i * 16
             pygame.draw.line(self.screen, col, (lx, yy), (lx+20, yy), 2)
             self.screen.blit(self.font.render(lab, True, col), (lx+25, yy-5))
+
+        # Prominent position-error badge (top-right)
+        if est and est.valid:
+            pe = np.linalg.norm(self.sub.position - est.position)
+            if pe < 20:
+                pe_col = (80, 255, 80)
+            elif pe < 100:
+                pe_col = (255, 220, 60)
+            else:
+                pe_col = (255, 80, 80)
+            pe_txt = f"Pos err: {_fmt_dist(pe)}"
+            pe_surf = self.bfont.render(pe_txt, True, pe_col)
+            pe_rect = pe_surf.get_rect()
+            pe_bg = pygame.Surface((pe_rect.width + 12, pe_rect.height + 8),
+                                   pygame.SRCALPHA)
+            pe_bg.fill((0, 0, 0, 180))
+            self.screen.blit(pe_bg, (W - pe_rect.width - 16, 4))
+            self.screen.blit(pe_surf, (W - pe_rect.width - 10, 8))
 
     def _draw_depth_bar(self):
         W, H = self.win_w, self.win_h
@@ -1012,7 +1299,9 @@ class Simulation:
     def run(self):
         while self.running:
             self.handle_events()
-            self.update()
+            steps = 1 if self._manual_active else self.sim_speed
+            for _ in range(steps):
+                self.update()
             self.draw()
             pygame.display.flip()
             self.clock.tick(self.fps)
@@ -1023,6 +1312,9 @@ class Simulation:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Acoustic Positioning Sim")
     parser.add_argument("--config", default="2_receivers",
-                        help="Filter config name (e.g. 2_receivers, 1_receiver)")
+                        help="Filter config name (e.g. 2_receivers, 1_receiver, sentry_1rx)")
+    parser.add_argument("--vehicle", default=None,
+                        help="Vehicle config name (e.g. sentry) or path")
     args = parser.parse_args()
-    Simulation(filter_config_name=args.config).run()
+    Simulation(filter_config_name=args.config,
+               vehicle_config_name=args.vehicle).run()

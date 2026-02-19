@@ -143,6 +143,11 @@ class ScriptedTrajectory:
 
     def __init__(self, pattern: str = "figure8"):
         self.pattern = pattern
+        # State for 'random' pattern
+        self._rng = np.random.RandomState()
+        self._rand_omega = 0.0
+        self._rand_switch_t = 0.0
+        self._rand_hold = 0.0
 
     def get_turn_rate(self, t: float) -> float:
         if self.pattern == "figure8":
@@ -167,5 +172,11 @@ class ScriptedTrajectory:
             return 0.03
         elif self.pattern == "drift":
             return 0.02 * np.sin(0.03 * t)
+        elif self.pattern == "random":
+            if t >= self._rand_switch_t:
+                self._rand_omega = self._rng.uniform(-0.3, 0.3)
+                self._rand_hold = self._rng.uniform(10.0, 60.0)
+                self._rand_switch_t = t + self._rand_hold
+            return self._rand_omega
         else:
             return 0.0

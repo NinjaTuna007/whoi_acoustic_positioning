@@ -3,11 +3,13 @@ YAML configuration loader for the acoustic positioning simulation.
 
 Config layout:
     config/
-      vehicle_dimensions.yaml   — AUV + ship physical properties
-      sim_ui.yaml               — Pygame display parameters
+      vehicle_params/
+        generic_auv.yaml       — default AUV + ship physical properties
+        sentry.yaml            — Sentry-specific vehicle params
+      sim_ui.yaml              — Pygame display parameters
       filter_params/
-        1_receiver.yaml         — filter/channel tuning for 1 receiver
-        2_receivers.yaml        — filter/channel tuning for 2 receivers
+        1_receiver.yaml        — filter/channel tuning for 1 receiver
+        2_receivers.yaml       — filter/channel tuning for 2 receivers
 """
 
 import os
@@ -15,7 +17,7 @@ import numpy as np
 import yaml
 from typing import Optional
 
-_CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config")
+_CONFIG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "config")
 
 
 def _load_yaml(path: str) -> dict:
@@ -23,11 +25,23 @@ def _load_yaml(path: str) -> dict:
         return yaml.safe_load(f) or {}
 
 
-def load_vehicle_config(path: Optional[str] = None) -> dict:
-    """Load vehicle_dimensions.yaml."""
-    if path is None:
-        path = os.path.join(_CONFIG_DIR, "vehicle_dimensions.yaml")
-    return _load_yaml(path)
+def load_vehicle_config(name_or_path: Optional[str] = None) -> dict:
+    """Load a vehicle params YAML file.
+
+    Args:
+        name_or_path: None for default, a bare name like "sentry" (resolved
+            to config/vehicle_params/sentry.yaml), or a full path.
+    """
+    if name_or_path is None:
+        return _load_yaml(os.path.join(_CONFIG_DIR, "vehicle_params", "generic_auv.yaml"))
+    if os.path.isfile(name_or_path):
+        return _load_yaml(name_or_path)
+    candidate = os.path.join(_CONFIG_DIR, "vehicle_params", name_or_path)
+    if not candidate.endswith(".yaml"):
+        candidate += ".yaml"
+    if os.path.isfile(candidate):
+        return _load_yaml(candidate)
+    return _load_yaml(os.path.join(_CONFIG_DIR, "vehicle_params", "generic_auv.yaml"))
 
 
 def load_filter_config(name_or_path: str = "2_receivers") -> dict:

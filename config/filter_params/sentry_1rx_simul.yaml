@@ -1,0 +1,75 @@
+# Sentry: 2 abort modems firing SIMULTANEOUSLY, 1 ship hydrophone.
+# Both modems broadcast at the same instant (stagger_delay=0) every 5s.
+# This enables paired TDOA for heading observability.
+# Deep water (2–6 km), long slant ranges.
+
+receiver_offsets: [50.0, -50.0]   # single hydrophone at ship center
+
+channel:
+  broadcast_interval: 5.0     # seconds between simultaneous bursts
+  stagger_delay: 0.0          # 0 = simultaneous (both modems fire together)
+  range_noise_std: 0.3        # metres
+  depth_noise_std: 2.0        # metres
+  packet_drop_prob: 0.05
+  outlier_prob: 0.02
+  outlier_scale: 50.0
+
+# --- Center-range filters (CV+WNOA baseline) ---
+ekf:
+  accel_noise: 0.1
+  gate_sigma: 4.0
+  warmup: 10
+  initial_cov_diag: [1.0, 1.0, 0.2, 0.2]
+
+pf:
+  accel_noise: 0.1
+  n_particles: 20000
+  resample_threshold: 0.4
+  roughening_std: 0.01
+  rejuvenation_frac: 0.05
+  divergence_guard: 80.0
+  gate_sigma: 4.0
+  warmup_meas: 20
+  initial_cov_diag: [1.0, 1.0, 0.2, 0.2]
+
+heading:
+  decay: 0.998
+
+# --- Unicycle UKF (same tuned params as sentry_1rx, may need re-tuning) ---
+# Starting from the 1rx-tuned params; the TDOA measurement should help
+# even without re-tuning since it adds heading information.
+unicycle_ukf:
+  accel_noise: 0.193
+  turn_noise: 0.800
+  depth_noise: 0.072
+  gate_sigma: 8.26
+  alpha: 1.98
+  beta: 2.0
+  kappa: 0.0
+  mission_depth: 2500.0
+  tdoa_noise_scale: 1.0       # scale TDOA R by this factor (>1 softens constraint)
+  initial_cov_diag: [100.0, 100.0, 1.0, 0.5, 0.5, 0.5]
+
+unicycle_ekf:
+  accel_noise: 0.58
+  turn_noise: 0.16
+  current_noise_x: 0.02
+  current_noise_y: 0.02
+  gate_sigma: 5.0
+  initial_cov_diag: [1.0, 1.0, 0.1, 0.15, 0.25, 0.25]
+
+unicycle_pf:
+  accel_noise: 0.58
+  turn_noise: 0.16
+  current_noise_x: 0.02
+  current_noise_y: 0.02
+  n_particles: 2000
+  resample_threshold: 0.3
+  roughening_std: 0.008
+  gate_sigma: 5.0
+  initial_cov_diag: [1.0, 1.0, 0.1, 0.15, 0.25, 0.25]
+
+current_measurement:
+  enabled: true
+  interval: 10.0
+  noise_std: 0.05

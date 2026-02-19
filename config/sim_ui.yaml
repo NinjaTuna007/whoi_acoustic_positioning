@@ -12,7 +12,9 @@ camera:
   max_scale: 200.0
 
 trail:
-  max_points: 4000
+  sub_max_points: 0        # 0 = unlimited (keep full true trajectory)
+  est_max_points: 10000
+  ship_max_points: 10000
 
 colors:
   background:     [12, 22, 42]

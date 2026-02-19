@@ -1,0 +1,87 @@
+# Sentry-realistic: 2 abort modems, 1 ship hydrophone.
+# Broadcast interval 30s (staggered → ~15s between measurements).
+# Deep water (2-6 km), long slant ranges, very small baseline/range ratio.
+
+receiver_offsets: [0.0]   # single hydrophone at ship center
+
+channel:
+  broadcast_interval: 30.0    # seconds (abort modem cycle)
+  range_noise_std: 0.3        # metres
+  depth_noise_std: 2.0        # metres (deeper = noisier pressure sensor)
+  packet_drop_prob: 0.05
+  outlier_prob: 0.02
+  outlier_scale: 50.0
+
+# --- Center-range filters (CV+WNOA baseline, state [x,y,vx,vy]) ---
+# NOTE: CV EKF uses WNOA Q which is already frame-rate independent.
+ekf:
+  accel_noise: 0.1
+  gate_sigma: 4.0
+  warmup: 10
+  initial_cov_diag: [1.0, 1.0, 0.2, 0.2]
+
+pf:
+  accel_noise: 0.1
+  n_particles: 20000
+  resample_threshold: 0.4
+  roughening_std: 0.01
+  rejuvenation_frac: 0.05
+  divergence_guard: 80.0
+  gate_sigma: 4.0
+  warmup_meas: 20
+  initial_cov_diag: [1.0, 1.0, 0.2, 0.2]
+
+heading:
+  decay: 0.998
+
+# --- Unicycle filters (modem-offset observation, state [x,y,theta,v,wx,wy]) ---
+#
+# Noise model uses CONTINUOUS-TIME spectral density coefficients.
+# Frame-rate independent: noise grows as σ·√T regardless of step size.
+#   accel_noise      — speed diffusion, m/s/√s.  Over 15s: speed std ≈ σ_a·√15
+#   turn_noise       — heading diffusion, rad/√s. Over 15s: heading std ≈ σ_w·√15
+#   current_noise_x/y — current drift, m/s/√s.   Over 15s: current std ≈ σ_c·√15
+
+unicycle_ekf:
+  accel_noise: 0.58           # m/s/√s  (speed std ~2.2 m/s over 15s)
+  turn_noise: 0.16            # rad/√s  (heading std ~0.6 rad over 15s)
+  current_noise_x: 0.02       # m/s/√s  (current drift ~0.08 m/s std over 15s)
+  current_noise_y: 0.02
+  gate_sigma: 5.0
+  initial_cov_diag: [1.0, 1.0, 0.1, 0.15, 0.25, 0.25]
+
+unicycle_ukf:
+  # State: [px, py, d, θ, vx, vy]
+  #   Ground-frame velocities, no current estimation.
+  #   SLANT RANGE observation (depth in state, not from message).
+  #   WNOA process noise couples (px,vx) and (py,vy).
+  #
+  # Auto-tuned via differential_evolution for 1-receiver scenario.
+  # Validation (30 × 900s): 172m RMSE, 1/30 diverged, NEES=0.88.
+  accel_noise: 0.193         # m/s² — WNOA acceleration intensity
+  turn_noise: 0.800          # rad/√s — heading diffusion (generous)
+  depth_noise: 0.072         # m/√s — allows small depth drift
+  gate_sigma: 8.26           # moderate — reject gross outliers
+  alpha: 1.98
+  beta: 2.0
+  kappa: 0.0
+  mission_depth: 2500.0      # metres — assumed mission depth
+  initial_cov_diag: [100.0, 100.0, 1.0, 0.5, 0.5, 0.5]
+
+unicycle_pf:
+  accel_noise: 0.58
+  turn_noise: 0.16
+  current_noise_x: 0.02
+  current_noise_y: 0.02
+  n_particles: 2000
+  resample_threshold: 0.3
+  roughening_std: 0.008
+  gate_sigma: 5.0
+  initial_cov_diag: [1.0, 1.0, 0.1, 0.15, 0.25, 0.25]
+
+# --- Ship-velocity current measurement ---
+# Fuses ship drift / ADCP as a noisy observation of ocean current [w_x, w_y].
+current_measurement:
+  enabled: true
+  interval: 10.0         # seconds between current updates
+  noise_std: 0.05        # m/s per component (surface-vs-depth uncertainty)

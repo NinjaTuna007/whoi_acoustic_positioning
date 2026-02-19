@@ -1,0 +1,45 @@
+# Sentry AUV physical dimensions (WHOI NDSF)
+# Based on drawings and discussion with Chris Thierauf.
+
+auv:
+  length: 2.4             # metres (overall vehicle length)
+  default_speed: 1.0      # m/s (standard survey speed)
+  max_speed: 1.5          # m/s (Sentry top speed)
+  default_depth: 2500.0   # metres — already at mission depth
+  start_x: 1000.0         # ~1km horizontal from ship
+  start_y: 200.0
+  start_theta: 0.5        # radians
+
+  # Dive profile: sub descends while moving forward, then starts survey.
+  # dive:
+  #   target_depth: 2000.0   # metres — mission depth
+  #   dive_rate: 0.5         # m/s descent rate (positive = diving)
+  #   horizontal_speed: 1.0  # m/s forward speed during dive
+  #   heading: 0.5           # radians — direction to swim during dive
+
+  # Survey pattern after dive is complete.
+  survey_pattern: lawnmower
+
+  # Abort modem positions along forward axis (origin at center).
+  # Separation ~145 cm.  Frequencies for reference only (not used in sim).
+  modems:
+    - id: front
+      offset: 0.725       # metres forward of center (9 kHz abort modem)
+    - id: back
+      offset: -0.725      # metres aft of center (13 kHz abort modem)
+
+ship:
+  length: 60.0             # metres (typical research vessel)
+  default_speed: 0.5       # m/s (slow drift / station-keeping)
+  max_speed: 5.0           # m/s
+  start_x: 0.0
+  start_y: 0.0
+  start_theta: 0.0
+
+# Ocean current simulation (Ornstein-Uhlenbeck mean-reverting process).
+# Ground-truth currents affect sub's position but not its heading/speed.
+# 'strength' is the stationary std of each current component (m/s),
+# NOT the diffusion coefficient.  Typical magnitude ≈ √2 × strength.
+current:
+  strength: 0.1            # m/s — stationary std per component (~0.14 m/s typical mag)
+  tau: 300.0               # seconds — mean-reversion timescale

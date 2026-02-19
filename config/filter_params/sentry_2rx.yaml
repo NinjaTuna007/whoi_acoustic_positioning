@@ -1,0 +1,80 @@
+# Sentry config: 2 abort modems on AUV, 2 well-spaced receivers on ship.
+# Broadcast interval 30s (staggered → ~15s between measurements).
+# Deep water (2–6 km), long slant ranges.
+#
+# Validated: 15.7 ± 4.9 m pos RMSE, 0/20 divergences (900s trials).
+
+receiver_offsets: [0.0, -400.0]   # 2 hydrophones, 400m spacing
+
+channel:
+  broadcast_interval: 30.0    # seconds (abort modem cycle)
+  range_noise_std: 0.3        # metres
+  depth_noise_std: 2.0        # metres (deeper = noisier pressure sensor)
+  packet_drop_prob: 0.05
+  outlier_prob: 0.02
+  outlier_scale: 50.0
+
+# --- Center-range filters (CV+WNOA baseline, state [x,y,vx,vy]) ---
+ekf:
+  accel_noise: 0.1
+  gate_sigma: 4.0
+  warmup: 10
+  initial_cov_diag: [1.0, 1.0, 0.2, 0.2]
+
+pf:
+  accel_noise: 0.1
+  n_particles: 20000
+  resample_threshold: 0.4
+  roughening_std: 0.01
+  rejuvenation_frac: 0.05
+  divergence_guard: 80.0
+  gate_sigma: 4.0
+  warmup_meas: 20
+  initial_cov_diag: [1.0, 1.0, 0.2, 0.2]
+
+heading:
+  decay: 0.998
+
+# --- Unicycle UKF (reworked: WNOA + slant range + depth in state) ---
+# State: [px, py, d, θ, vx, vy]
+#   Ground-frame velocities, no current estimation.
+#   Observation is SLANT RANGE (depth in state, not from message).
+#   WNOA process noise couples (px,vx) and (py,vy).
+#
+# Validated 2025: 15.7 ± 4.9 m RMSE, 0/20 divergences @ 900s.
+unicycle_ukf:
+  accel_noise: 0.15          # m/s² — WNOA acceleration intensity
+  turn_noise: 0.3            # rad/√s — heading diffusion
+  depth_noise: 0.01          # m/√s — depth barely changes during mission
+  gate_sigma: 20.0           # wide — never reject sparse measurements
+  alpha: 1.5
+  beta: 2.0
+  kappa: 0.0
+  mission_depth: 2500.0      # metres — assumed mission depth
+  initial_cov_diag: [100.0, 100.0, 1.0, 0.5, 0.5, 0.5]
+
+# --- Legacy unicycle filters (kept for comparison) ---
+unicycle_ekf:
+  accel_noise: 0.58
+  turn_noise: 0.16
+  current_noise_x: 0.02
+  current_noise_y: 0.02
+  gate_sigma: 5.0
+  initial_cov_diag: [1.0, 1.0, 0.1, 0.15, 0.25, 0.25]
+
+unicycle_pf:
+  accel_noise: 0.58
+  turn_noise: 0.16
+  current_noise_x: 0.02
+  current_noise_y: 0.02
+  n_particles: 2000
+  resample_threshold: 0.3
+  roughening_std: 0.008
+  gate_sigma: 5.0
+  initial_cov_diag: [1.0, 1.0, 0.1, 0.15, 0.25, 0.25]
+
+# --- Ship-velocity current measurement ---
+current_measurement:
+  enabled: true
+  interval: 10.0
+  noise_std: 0.05

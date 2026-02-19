@@ -64,6 +64,7 @@ class AcousticChannel:
         n_receivers: int = 2,
         modem_ids: List[str] = None,
         broadcast_interval: float = 1.0,
+        stagger_delay: float = None,
         range_noise_std: float = 0.3,
         depth_noise_std: float = 1.0,
         sos_bias: float = 0.0,
@@ -84,12 +85,20 @@ class AcousticChannel:
         self.c_assumed = speed_of_sound
         self.c_true = speed_of_sound + sos_bias
 
-        # Modem scheduling: evenly stagger N modems within each interval
         self.modem_ids = modem_ids if modem_ids is not None else ["front", "back"]
         n_modems = len(self.modem_ids)
+
+        # stagger_delay=None → auto-stagger evenly within interval
+        # stagger_delay=0   → simultaneous (all modems fire together)
+        # stagger_delay>0   → fixed delay between consecutive modems
+        if stagger_delay is None:
+            gap = broadcast_interval / n_modems
+        else:
+            gap = float(stagger_delay)
+        self.stagger_delay = gap
+
         self.next_times = {
-            mid: broadcast_interval * i / n_modems
-            for i, mid in enumerate(self.modem_ids)
+            mid: gap * i for i, mid in enumerate(self.modem_ids)
         }
 
         self.in_flight: List[Broadcast] = []

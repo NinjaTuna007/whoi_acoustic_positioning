@@ -1,90 +1,199 @@
-# Acoustic Positioning Simulator
+# WHOI Acoustic Positioning Simulator
 
-A 2D simulation environment for estimating the position and heading of a
-torpedo-style AUV (Autonomous Underwater Vehicle) using acoustic range
-measurements from two hull-mounted modems to a surface ship.
+A simulation and estimation framework for tracking a deep-sea AUV using
+acoustic range measurements from hull-mounted modems to a single surface
+ship hydrophone.  Developed in the context of WHOI's Sentry AUV, which
+operates at depths of 2--6 km with two abort modems broadcasting
+one-way travel time (OWTT) pings every 30 seconds.
 
 ## Problem
 
-A small AUV has two acoustic modems (front and back, ~1 m apart) that
-broadcast at fixed intervals.  A surface ship with two hydrophones (~20 m
-apart) receives these broadcasts and computes time-of-arrival ranges.  The
-goal is to estimate the AUV's position and heading in real time from these
-noisy, intermittent range measurements.
+Sentry carries three WHOI Micro-Modems: one for telemetry (once per minute)
+and two for emergency abort (every 30 s, staggered 15 s apart).  The ship
+has a single hydrophone.  From these sparse, noisy, range-only measurements
+we want to estimate the AUV's position, depth, heading, and velocity in
+real time — without DVL, without USBL, and at slant ranges of 2--6 km
+where the modem baseline (1.45 m) subtends < 0.03 degrees.
 
 Key challenges:
-- **Range-only observations** -- no bearing information from a single range.
-- **Short modem baseline** (1 m) provides weak heading information at typical
-  operating ranges (hundreds of metres to kilometres).
-- **Depth dimension** -- the AUV can be 0-3 km deep; slant range must be
-  converted to horizontal range using a noisy depth sensor.
-- **Realistic noise** -- packet drops, outliers, speed-of-sound bias, and
-  depth-sensor noise all corrupt the measurements.
 
-## Architecture
+- **Range-only observations** — no bearing from a single receiver.
+- **Tiny modem baseline** (1.45 m) vs. slant range (2--6 km) makes heading
+  nearly unobservable at depth.
+- **Depth in state** — no depth telemetry in abort pings; depth must be
+  estimated alongside position.
+- **Realistic noise** — packet drops, outliers, speed-of-sound bias, and
+  depth-sensor noise all corrupt measurements.
 
+## System Pipeline
+
+```mermaid
+flowchart LR
+  subgraph sim [Simulation Loop]
+    V[Vehicle Dynamics] --> B[Acoustic Broadcast]
+    B --> C[Channel Model]
+    C -->|"noisy ranges"| F[UKF Filter]
+    F -->|"state estimate"| HUD[Pygame HUD]
+  end
+  CFG[YAML Configs] --> sim
 ```
-sim.py          Interactive pygame simulation (ship + AUV, controls, HUD)
-vehicle.py      Vehicle dynamics (unicycle model, scripted trajectories)
-acoustics.py    Acoustic channel model (broadcast/receive, 5-source noise)
-estimator.py    EKF + Particle Filter estimators + heading disambiguator
-analyze.py      Headless simulation + matplotlib analysis (--compare mode)
-test_ekf.py     Convergence test suite + EKF vs PF head-to-head
+
+The simulation runs a physics loop at configurable speed (real-time or
+fast-forward).  Each tick updates vehicle dynamics, fires acoustic
+broadcasts on schedule, propagates them through the noisy channel, and
+feeds any received measurements to the Unscented Kalman Filter.
+
+## Filter Architecture
+
+The primary estimator is a **6-state Unscented Kalman Filter** (UKF):
+
+| Index | State | Description |
+|-------|-------|-------------|
+| 0 | px | Position x (metres) |
+| 1 | py | Position y (metres) |
+| 2 | d  | Depth (metres, positive down) |
+| 3 | theta | Heading (radians) |
+| 4 | vx | Ground-frame velocity x (m/s) |
+| 5 | vy | Ground-frame velocity y (m/s) |
+
+**Process model:** Constant velocity with White Noise on Acceleration (WNOA).
+Position evolves as `px += vx*dt`, velocities persist with coupled
+position-velocity process noise.  Depth and heading have independent small
+diffusion noise.
+
+**Observations:**
+
+```mermaid
+flowchart TB
+  subgraph process [Process Model]
+    X0["x_k"] -->|"constant velocity + WNOA noise"| X1["x_{k+1}"]
+  end
+  subgraph obs [Observation Model]
+    X1 --> Slant["h(x) = slant range to receiver"]
+    X1 --> TDOA["h_tdoa(x) = r_front - r_back"]
+    X1 --> Heading["pseudo: theta = atan2(vy, vx)"]
+  end
 ```
 
-### Estimators
+1. **Slant range** — 3D distance from each modem (placed at body-frame
+   offset along heading) to the ship receiver.  Depth is part of the state,
+   avoiding noise amplification from slant-to-horizontal conversion.
+2. **Paired TDOA** — when both modems fire simultaneously, the range
+   differential `r_front - r_back` provides a heading-sensitive measurement
+   with no motion contamination.
+3. **Heading-from-velocity pseudo-measurement** — soft constraint
+   `theta ≈ atan2(vy, vx)`, tightening at higher speeds.
 
-Two filter backends with identical interfaces:
+### Simultaneous Broadcast Mode
 
-#### 1. EKF (Extended Kalman Filter)
+When configured with `stagger_delay: 0`, both modems fire at the same
+instant.  The receiver gets two ranges from the same AUV pose, enabling a
+clean TDOA measurement:
 
-Constant-velocity state `[x, y, vx, vy]` with White Noise on Acceleration
-(WNOA) process noise.  The observation model measures range from the AUV
-*center* to each ship hydrophone, deliberately ignoring the modem offset.
-Fast (O(1) per measurement) and near-optimal in typical conditions.
+```mermaid
+flowchart TB
+  subgraph broadcast [Broadcast Scheduling]
+    A["Modem A fires at t"] --> C[Both in flight]
+    B["Modem B fires at t"] --> C
+  end
+  subgraph propagation [Acoustic Channel]
+    C -->|"slant/c delay"| D["Receiver gets r_front, r_back"]
+  end
+  subgraph filter [UKF Updates]
+    D --> E["update(front, r_front)"]
+    D --> G["update_tdoa(r_front - r_back)"]
+  end
+  G -->|"constrains theta"| H["State: px, py, d, theta, vx, vy"]
+  E -->|"constrains position"| H
+```
 
-#### 2. PF (Particle Filter)
+To avoid information double-counting, only one individual range update
+(not both) is processed alongside the TDOA for each simultaneous pair.
 
-Hybrid EKF-warmed bootstrap particle filter with 2000 particles.  The
-internal EKF handles the first 40 measurements (localization), then spawns
-particles from the converged posterior.  5% of particles are refreshed from
-the running EKF on each resample to prevent long-term collapse.
+## Noise Pipeline
 
-**When to use which:**
-- **EKF**: Best in typical conditions (moderate depth, standard noise).
-- **PF**: Better in adversarial conditions (deep water, ship stopped, high
-  noise).  Less likely to diverge catastrophically.
-
-Both share the same **heading disambiguator**: a log-likelihood ratio test
-comparing `atan2(vy, vx)` against the 180-degree-flipped alternative using
-the front/back modem offset.
-
-Heading output: `atan2(vy, vx)` + (180 degrees if disambiguator fires).
-
-### Noise Model
+```mermaid
+flowchart LR
+  TrueRange["True Slant Range"] --> SOS["SoS Bias"]
+  SOS --> Gauss["Gaussian Noise"]
+  Gauss --> Drop{"Packet Drop?"}
+  Drop -->|"yes"| Lost[Lost]
+  Drop -->|"no"| Outlier{"Outlier?"}
+  Outlier -->|"yes"| BigNoise["+ N(0, 50m)"]
+  Outlier -->|"no"| Meas["Measured Range"]
+  BigNoise --> Meas
+```
 
 | Source | Parameter | Default | Effect |
 |--------|-----------|---------|--------|
 | Range noise | `range_noise_std` | 0.3 m | Gaussian on slant range |
-| Depth sensor | `depth_noise_std` | 1.0 m | Gaussian on reported depth |
+| Depth sensor | `depth_noise_std` | 2.0 m | Gaussian on reported depth |
 | Speed-of-sound bias | `sos_bias` | 0.0 m/s | Multiplicative range error |
 | Packet drops | `packet_drop_prob` | 0.05 | 5% of measurements lost |
-| Outliers | `outlier_prob` / `outlier_scale` | 0.02 / 50 m | Large random range errors |
+| Outliers | `outlier_prob` / `outlier_scale` | 0.02 / 50 m | Large random errors |
 
-The EKF uses a Mahalanobis-distance innovation gate (default 5-sigma) to
-reject outlier measurements before they corrupt the filter state.
+Propagation delay is modelled: messages stay in-flight for `slant_range / c`
+seconds before the receiver can process them.
 
-## Requirements
+## Repository Structure
 
-- Python 3.10+
-- `numpy`
-- `pygame` (for the interactive simulation)
-- `matplotlib` (for the end-screen summary and analysis plots)
+```
+whoi_acoustic_positioning/
+├── whoi_ap/                    Core library (importable package)
+│   ├── acoustics.py            Acoustic channel model
+│   ├── config_loader.py        YAML config resolution
+│   ├── estimator.py            EKF, PF, UnicycleEKF, UnicycleUKF, UnicyclePF
+│   └── vehicle.py              Vehicle/Ship dynamics, scripted trajectories
+├── scripts/                    Runnable entry points
+│   ├── sim.py                  Interactive Pygame simulation
+│   ├── analyze.py              Headless analysis with matplotlib
+│   ├── test_ekf.py             Convergence test suite
+│   └── tune_ukf.py             Automated UKF tuning (differential evolution)
+├── config/                     All YAML configuration
+│   ├── filter_params/          Filter tuning per receiver setup
+│   │   ├── sentry_1rx.yaml     1 receiver, staggered 30s (tuned)
+│   │   ├── sentry_1rx_simul.yaml  1 receiver, simultaneous 5s
+│   │   ├── sentry_2rx.yaml     2 receivers, 400m spacing (tuned)
+│   │   ├── 1_receiver.yaml     Generic 1-receiver
+│   │   └── 2_receivers.yaml    Generic 2-receiver
+│   ├── vehicle_params/         Vehicle physical properties
+│   │   ├── generic_auv.yaml    Default AUV + ship params
+│   │   └── sentry.yaml         Sentry-specific params
+│   └── sim_ui.yaml             Display / UI settings
+├── docs/
+│   └── ProjectOverview.md      WHOI context and meeting notes
+├── LOGS.md                     Development journal (34 entries)
+├── README.md
+├── pyproject.toml
+└── requirements.txt
+```
 
-Install with:
+## Configuration
+
+All parameters are externalised into YAML files under `config/`.
+
+**Switch receiver setup:**
 
 ```bash
-pip install numpy pygame matplotlib
+python scripts/sim.py --vehicle sentry --filter sentry_1rx        # 1 receiver
+python scripts/sim.py --vehicle sentry --filter sentry_2rx        # 2 receivers
+python scripts/sim.py --vehicle sentry --filter sentry_1rx_simul  # simultaneous TDOA
+```
+
+**Key config knobs** in `config/filter_params/*.yaml`:
+
+```yaml
+channel:
+  broadcast_interval: 30.0    # seconds between broadcast cycles
+  stagger_delay: null          # null = auto-stagger, 0 = simultaneous
+
+unicycle_ukf:
+  accel_noise: 0.193           # WNOA acceleration intensity (m/s^2)
+  turn_noise: 0.800            # heading diffusion (rad/sqrt(s))
+  depth_noise: 0.072           # depth diffusion (m/sqrt(s))
+  gate_sigma: 8.26             # innovation gate (sigma)
+  tdoa_noise_scale: 1.0        # inflate TDOA noise (>1 softens constraint)
+  mission_depth: 2500.0        # assumed operating depth (m)
 ```
 
 ## Usage
@@ -92,111 +201,71 @@ pip install numpy pygame matplotlib
 ### Interactive Simulation
 
 ```bash
-python sim.py
+python3 scripts/sim.py
+python3 scripts/sim.py --vehicle sentry --config sentry_1rx
 ```
 
-The window is **resizable** -- just drag the edges or corners.
+The window is resizable.  Zoom with scroll wheel, pan with middle-drag.
 
-**Controls:**
-
-| Key / Mouse | Action |
-|-------------|--------|
+| Key | Action |
+|-----|--------|
 | W / S | AUV speed (forward / brake) |
 | A / D | AUV turn (left / right) |
 | E / X | AUV depth (ascend / descend) |
 | Arrow keys | Ship (Up/Down = speed, Left/Right = turn) |
-| Scroll wheel | Zoom in / out (centered on cursor) |
-| Middle-drag / Shift+Left-drag | Pan camera |
-| R | Reset camera to auto-track (keeps both vehicles in view) |
-| Backspace | Reset simulation |
-| T | Toggle filter (EKF / PF) |
-| F1 | Toggle AUV autopilot |
-| F2 | Toggle Ship autopilot |
-| P | Cycle AUV autopilot pattern (figure8, circle, straight, lawnmower) |
-| N | Toggle noise on/off |
-| +/- | Adjust noise level |
-| U | Toggle uncertainty ellipse |
-| Space | Pause |
-| Q / Escape | Quit (shows summary screen) |
+| Scroll wheel | Zoom in/out |
+| Middle-drag | Pan camera |
+| R | Reset camera to auto-track |
+| T | Cycle filter mode |
+| F1 / F2 | Toggle AUV / Ship autopilot |
+| +/- | Sim speed multiplier |
+| Q / Escape | Quit (shows summary) |
 
-Zooming or panning switches the camera to **manual mode** (shown in the HUD).
-Press **R** to return to automatic tracking.
-
-When you quit, a summary screen displays:
-- True vs estimated AUV trajectories (top-down)
-- Detailed overlay with error lines
-- Position error over time
-- Heading error over time
-
-Press any key or click to dismiss the summary and exit.
-
-### Convergence Tests
+### Automated Tuning
 
 ```bash
-python test_ekf.py
+python3 scripts/tune_ukf.py                                    # full run
+python3 scripts/tune_ukf.py --quick                             # smoke test
+python3 scripts/tune_ukf.py --filter-config sentry_1rx_simul    # tune for TDOA
 ```
 
-Runs 7 scenarios for both EKF and PF (varying depth, noise level, ship
-motion), followed by a 10-seed head-to-head comparison with smoothness
-metrics.
+Uses `scipy.optimize.differential_evolution` over headless Monte Carlo
+trials to find optimal UKF noise parameters.
 
 ### Headless Analysis
 
 ```bash
-python analyze.py                        # EKF (default)
-python analyze.py --filter PF            # Particle Filter
-python analyze.py --compare              # Side-by-side EKF vs PF
-python analyze.py --compare --seed 42    # Reproducible comparison
-python analyze.py --depth 1000 --noise 1 # Custom scenario
+python scripts/analyze.py --compare              # EKF vs PF side-by-side
+python scripts/analyze.py --filter PF --depth 1000
 ```
 
-Generates matplotlib plots of position error, heading error, trajectories,
-and (in `--compare` mode) side-by-side filter performance.
+## Key Results
 
-## Key Findings
+| Configuration | Receivers | Broadcast | UKF RMSE | Divergence |
+|---------------|-----------|-----------|----------|------------|
+| `sentry_2rx` | 2 (400 m spacing) | Stagger 30 s | **16 m** | 0% |
+| `sentry_1rx` | 1 (center) | Stagger 30 s | **173 m** | 3% |
+| `sentry_1rx_simul` | 1 (center) | Simultaneous 5 s | ~280 m | 85% div |
 
-1. **Single receiver is fundamentally unobservable** for absolute position.
-   Rotational symmetry around the receiver preserves all range measurements.
-   Two receivers (on the same ship) break this symmetry.
+The 11x gap between 1-receiver and 2-receiver performance reflects a
+**fundamental geometric limitation**: a single range sensor constrains
+only the radial direction, leaving tangential motion unobservable.  Two
+receivers break this symmetry.
 
-2. **The CV + WNOA model is far superior to a unicycle EKF** for this
-   geometry.  Estimating heading explicitly from 1 m modem separation at
-   500 m+ range has SNR ~ 1.7 per measurement -- too weak.  The constant-
-   velocity model avoids heading in the state entirely.
+Simultaneous TDOA broadcasts add heading information via the range
+differential, but at 2500 m depth the heading signal (0.54 m) is
+comparable to measurement noise (0.42 m per TDOA), limiting practical
+benefit.  See `LOGS.md` Entry 33--34 for detailed analysis.
 
-3. **Heading refinement from two broadcasters is limited by position
-   uncertainty**, not range noise.  At 500 m range with 5 m position
-   uncertainty and 0.5 m modem offset, the heading information per
-   measurement is ~0.025 rad^-2 -- resulting in ~20 degree accuracy even
-   after hundreds of measurements.
+## Installation
 
-4. **Depth noise amplification** is the dominant error source at large
-   depth-to-horizontal-distance ratios.  At 3 km depth with 500 m
-   horizontal distance, 1 m depth noise amplifies to ~6 m horizontal error.
+```bash
+pip install -e .            # editable install (recommended)
+# or
+pip install -r requirements.txt
+```
 
-5. **Typical performance** (200 m depth, 0.3 m range noise, figure-8
-   trajectory, 120 seconds):
-   - Position error: 2-6 m
-   - Heading error: 10-25 degrees
-   - Position uncertainty (1-sigma): 2-3 m
-
-## Typical Performance
-
-Conditions: depth = 200 m, range noise = 0.3 m, ship moving, AUV figure-8,
-120 seconds, 10-seed average.
-
-| Metric | EKF | PF (50k particles) | PF wins |
-|--------|-----|-----|---------|
-| Position error (last 20) | **3.3 m** | 6.8 m | 1/10 seeds |
-| Heading error (last 20) | **30 deg** | 47 deg | 4/10 seeds |
-| Estimate jitter | **1.63** | 1.83 | **5/10 seeds** |
-| Measurements accepted | ~600 | ~600 | — |
-
-The EKF is better on average in typical conditions, but the PF wins on
-smoothness in half the trials and provides a more robust safety net.
-
-**Key insight**: Neither filter is strictly better.  Use EKF for typical
-operations, PF when smoothness matters or when conditions are harsh.
+Requires Python 3.10+.
 
 ## License
 

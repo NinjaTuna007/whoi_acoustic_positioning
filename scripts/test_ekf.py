@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Convergence tests: EKF vs Particle Filter, configurable receiver counts."""
+import sys, os
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), os.pardir))
+
 import numpy as np
-from vehicle import Vehicle, Ship, ScriptedTrajectory
-from acoustics import AcousticChannel
-from estimator import EKFEstimator, ParticleFilterEstimator
-from config_loader import load_vehicle_config, load_filter_config, cfg_diag_cov
+from whoi_ap.vehicle import Vehicle, Ship, ScriptedTrajectory
+from whoi_ap.acoustics import AcousticChannel
+from whoi_ap.estimator import EKFEstimator, ParticleFilterEstimator
+from whoi_ap.config_loader import load_vehicle_config, load_filter_config, cfg_diag_cov
 
 
 def run_test(duration=120.0, dt=0.01, sub_pattern="figure8",
@@ -56,6 +59,7 @@ def run_test(duration=120.0, dt=0.01, sub_pattern="figure8",
         n_receivers=ship.n_receivers,
         modem_ids=modem_ids,
         broadcast_interval=ch_cfg.get("broadcast_interval", 1.0),
+        stagger_delay=ch_cfg.get("stagger_delay", None),
         range_noise_std=noise_std,
         depth_noise_std=ch_cfg.get("depth_noise_std", 1.0),
         packet_drop_prob=ch_cfg.get("packet_drop_prob", 0.05),

@@ -4,6 +4,7 @@
 auv:
   length: 1.0           # metres
   default_speed: 1.5    # m/s
+  max_speed: 3.0        # m/s
   default_depth: 200.0  # metres below surface
   start_x: 500.0        # metres
   start_y: -300.0
@@ -20,6 +21,13 @@ auv:
 ship:
   length: 30.0           # metres
   default_speed: 2.0     # m/s
+  max_speed: 5.0         # m/s
   start_x: 0.0
   start_y: 0.0
   start_theta: 0.0
+
+# Ocean current simulation (Ornstein-Uhlenbeck mean-reverting process).
+# 'strength' = stationary std per component (m/s).  Typical magnitude ≈ √2 × strength.
+current:
+  strength: 0.1            # m/s per component (~0.14 m/s typical magnitude)
+  tau: 300.0               # seconds

@@ -11,3 +11,6 @@ build/
 *.so
 .venv/
 venv/
+
+# Tuning output files (results live in config/filter_params/)
+tuned_*.yaml
